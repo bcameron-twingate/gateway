@@ -32,3 +32,5 @@ junit-*.xml
 dist/
 /.envrc.local
 /.claude/settings.local.json
+
+claudedocs/
