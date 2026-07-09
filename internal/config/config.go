@@ -15,6 +15,8 @@ import (
 	"go.uber.org/zap"
 	"go.yaml.in/yaml/v4"
 	"golang.org/x/crypto/ssh"
+
+	"gateway/internal/accesspolicy"
 )
 
 var (
@@ -75,8 +77,9 @@ type KubernetesUpstream struct {
 }
 
 type SSHConfig struct {
-	Gateway SSHGatewayConfig `yaml:"gateway"`
-	CA      SSHCAConfig      `yaml:"ca"`
+	Gateway SSHGatewayConfig           `yaml:"gateway"`
+	CA      SSHCAConfig                `yaml:"ca"`
+	Access  *accesspolicy.AccessConfig `yaml:"access,omitempty"` // nil = stock behavior
 }
 
 type SSHGatewayConfig struct {
@@ -343,6 +346,12 @@ func (s *SSHConfig) Validate() error {
 
 	if err := s.CA.Validate(); err != nil {
 		return fmt.Errorf("ca: %w", err)
+	}
+
+	if s.Access != nil {
+		if err := s.Access.Validate(); err != nil {
+			return fmt.Errorf("access: %w", err)
+		}
 	}
 
 	return nil

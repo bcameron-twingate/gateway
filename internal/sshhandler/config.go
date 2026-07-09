@@ -17,6 +17,7 @@ import (
 	"go.uber.org/zap"
 	"golang.org/x/crypto/ssh"
 
+	"gateway/internal/accesspolicy"
 	"gateway/internal/config"
 )
 
@@ -61,6 +62,11 @@ type Config struct {
 	userCertTTL      time.Duration
 	gatewayUsername  string
 
+	// accessEngine resolves the requested SSH username against the access policy.
+	// It is nil when the ssh.access section is omitted, in which case the
+	// gateway behaves exactly as upstream.
+	accessEngine *accesspolicy.Engine
+
 	auditLog *config.AuditLogConfig
 	logger   *zap.Logger
 }
@@ -97,6 +103,12 @@ func NewConfig(auditLogConfig *config.AuditLogConfig, sshCfg *config.SSHConfig, 
 		userCertTTL = defaultUserCertTTL
 	}
 
+	// Build the access-policy engine only when the opt-in section is present.
+	var accessEngine *accesspolicy.Engine
+	if sshCfg.Access != nil {
+		accessEngine = accesspolicy.NewEngine(sshCfg.Access)
+	}
+
 	return &Config{
 		caConfig:         caConfig,
 		gatewaySigner:    gatewaySigner,
@@ -104,6 +116,7 @@ func NewConfig(auditLogConfig *config.AuditLogConfig, sshCfg *config.SSHConfig, 
 		hostCertTTL:      hostCertTTL,
 		userCertTTL:      userCertTTL,
 		gatewayUsername:  sshCfg.Gateway.Username,
+		accessEngine:     accessEngine,
 
 		auditLog: auditLogConfig,
 		logger:   logger,

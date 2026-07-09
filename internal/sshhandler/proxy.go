@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net"
 	"sync"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"go.uber.org/zap"
 	"golang.org/x/crypto/ssh"
 
+	"gateway/internal/accesspolicy"
 	"gateway/internal/connect"
 )
 
@@ -68,7 +70,10 @@ func (f *defaultConnPairFactory) NewConnPair(logger *zap.Logger, sshCtx *sshCont
 	return NewSSHConnPair(logger, sshCtx, downstreamConn, downstreamChannels, downstreamRequests, upstreamConn, upstreamChannels, upstreamRequests)
 }
 
-var errShuttingDown = errors.New("shutting down")
+var (
+	errShuttingDown   = errors.New("shutting down")
+	errAccessRejected = errors.New("access rejected by policy")
+)
 
 // Timeout for connecting to the upstream SSH server.
 const upstreamConnTimeout = 10 * time.Second
@@ -201,6 +206,34 @@ func (p *SSHProxy) serveConn(ctx context.Context, conn connect.Conn) error {
 		clientVersion: string(downstreamSSHConn.ClientVersion()),
 	}
 
+	// Seam A: resolve the client's requested OS user against the access policy
+	// and feed the result into the cert-minting path below. A nil engine means
+	// the ssh.access section was omitted, so behavior is stock upstream.
+	if p.config.accessEngine != nil {
+		claims := conn.GATClaims()
+		decision := p.config.accessEngine.Resolve(accesspolicy.Request{
+			SSOUser:       claims.User.Username,
+			Groups:        claims.User.Groups,
+			Resource:      claims.Resource.Address,
+			RequestedUser: downstreamSSHConn.User(),
+		})
+
+		logger.Info("SSH access decision", zap.Object("authz", decision))
+
+		if decision.Rejected() {
+			logger.Warn("SSH connection rejected by access policy", zap.Any("ssh", sshCtx.baseFields()))
+
+			rejectDownstreamSSH(downstreamSSHConn, downstreamSSHChannelsChan, logger, sshCtx)
+
+			return fmt.Errorf("%w: user %q on %q", errAccessRejected, downstreamSSHConn.User(), upstream.address)
+		}
+
+		if decision.Matched() {
+			upstream.username = decision.ResolvedUser
+			sshCtx.username = decision.ResolvedUser
+		}
+	}
+
 	upstreamConfig, err := p.config.GetUpstreamConfig(ctx, upstream)
 	if err != nil {
 		closeDownstreamSSH(downstreamSSHConn, downstreamSSHChannelsChan, logger, sshCtx)
@@ -270,6 +303,23 @@ func closeDownstreamSSH(conn ssh.Conn, channels <-chan ssh.NewChannel, logger *z
 		chLogger.Debug("Rejecting channel")
 
 		if err := newChannel.Reject(ssh.ConnectionFailed, "upstream connection failed"); err != nil {
+			chLogger.Error("Failed to reject channel", zap.Error(err))
+		}
+	}
+}
+
+// rejectDownstreamSSH closes the connection and rejects any queued channels with
+// an access-policy reason. It mirrors closeDownstreamSSH but surfaces a
+// policy-specific message to the client rather than an upstream-failure one.
+func rejectDownstreamSSH(conn ssh.Conn, channels <-chan ssh.NewChannel, logger *zap.Logger, sshCtx *sshContext) {
+	_ = conn.Close()
+
+	for newChannel := range channels {
+		chCtx := newSSHChannelContext(sshCtx, newChannel.ChannelType(), labelDownstream, labelUpstream)
+		chLogger := logger.With(zap.Any("ssh", chCtx.baseFields()))
+		chLogger.Debug("Rejecting channel")
+
+		if err := newChannel.Reject(ssh.Prohibited, "access denied by gateway policy"); err != nil {
 			chLogger.Error("Failed to reject channel", zap.Error(err))
 		}
 	}
