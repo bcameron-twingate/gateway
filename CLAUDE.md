@@ -28,9 +28,10 @@ The fork's `master` is the integration branch deployed to the `twindemobc` demo 
    only at the narrow seams documented in `claudedocs/TECHNICAL_PLAN.md`.
 3. **Branch discipline.** All feature branches base off upstream `master`, never off each other.
    Cross-feature integration happens only on fork `master`. Each session declares its target
-   branch; verify you are on it before writing code (read-only check — see Git Policy).
+   branch; verify you are on it before writing code, and switch/create it if needed (see Git Policy).
 4. **MPL-2.0 headers** on every new file (linter-enforced).
-5. **No git commands, ever** (see Git Policy).
+5. **Branch discipline is enforced by Claude** (see Git Policy) — Claude may run git commands, but
+   feature branches always base off upstream `master` and integration happens only on fork `master`.
 6. **Upstream conventions win.** Where this document and personal/stack defaults conflict with
    the upstream repo's established patterns, upstream patterns win.
 
@@ -42,8 +43,8 @@ At the start of every Claude Code session, use the `task-orchestrator` agent to:
 2. Read the current session file from `claudedocs/sessions/` (check `claudedocs/SESSIONS.md` overview table
    for the current session number, then open `claudedocs/sessions/NN-slug.md`)
 3. Confirm the session's declared target branch matches the current branch (`git branch
-   --show-current` is the one permitted read-only git command; if it mismatches, STOP and ask
-   the user to switch)
+   --show-current`); if it mismatches, switch to it (`git checkout`), creating it from upstream
+   `master` if it does not yet exist, per the branch model — then continue
 4. Produce an execution plan before writing any code
 
 **Find sessions:** `ls claudedocs/sessions/` or the overview table in `claudedocs/SESSIONS.md`
@@ -149,16 +150,23 @@ CI's Linux (LF) checkout. Never treat those CRLF-only gci findings as real code 
 
 ## Git Policy
 
-**Claude Code must NEVER run any git command that reads from the network or mutates state.** No
-`git add`, `git commit`, `git push`, `git checkout`, `git rebase`, `git merge`, `git stash`, or
-similar. The single permitted git command is `git branch --show-current` for the Session Start
-branch check. All version control — commits, branch creation, merges to `master`, upstream rebases,
-PRs — is handled manually by the user. At the end of each session, prompt the user to review and
-commit, and provide a suggested conventional-commit message (upstream uses svu + conventional
-commits for versioning: `feat:`, `fix:`, `chore:`, `docs:`, `test:`, `refactor:`, `ci:`).
+**Claude Code may run git commands** — branch creation, `git checkout`, `git add`, `git commit`,
+`git merge` — to keep the fork on-model. Follow these rules:
 
-This overrides the upstream repo's "Before Committing" / "PR Creation" AI guidance: run the
-checks, but never commit.
+- **Conventional commits.** All commit messages use conventional-commit prefixes (upstream uses svu
+  for versioning: `feat:`, `fix:`, `chore:`, `docs:`, `test:`, `refactor:`, `ci:`). End commit
+  messages with the Co-Authored-By trailer the harness requires.
+- **Branch discipline still holds.** Feature branches are created from upstream `master`
+  (`git checkout -b feat/... master`), never off each other. Merges into fork `master` are the only
+  cross-feature integration point. Never rebase onto or force-push shared branches.
+- **Commit when the work is checkpoint-ready** — after `make lint && make test` pass clean — or when
+  the user asks. Never commit failing or unvalidated code.
+- **Confirm before outward-facing or irreversible operations:** `git push`, force-push,
+  `git reset --hard`, history rewrites, tag/release pushes, and upstream rebases. Ask first unless
+  the user has explicitly authorized that specific action.
+
+This overrides the upstream repo's "Before Committing" / "PR Creation" AI guidance only insofar as
+Claude may now perform the commit; still run all checks first.
 
 ## Code Style & Conventions (upstream house rules)
 
