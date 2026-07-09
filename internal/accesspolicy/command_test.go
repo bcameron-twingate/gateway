@@ -165,6 +165,13 @@ func TestCommandRules_CheckSubsystem(t *testing.T) {
 	assert.Equal(t, CommandAllowed, (&CommandRules{AllowSftp: true}).CheckSubsystem("sftp").Outcome)
 	// Only sftp is gated; other subsystems pass regardless of the sftp gate.
 	assert.Equal(t, CommandAllowed, (&CommandRules{AllowSftp: false}).CheckSubsystem("netconf").Outcome)
+
+	// A forceCommand pins the session, so every subsystem is denied — sftp would
+	// otherwise bypass the pin even though AllowSftp defaults open.
+	forced := &CommandRules{AllowSftp: true, ForceCommand: "/usr/bin/menu"}
+	assert.Equal(t, CommandDeniedSubsystem, forced.CheckSubsystem("sftp").Outcome, "forceCommand denies sftp")
+	assert.Equal(t, CommandDeniedSubsystem, forced.CheckSubsystem("netconf").Outcome, "forceCommand denies any subsystem")
+	assert.False(t, forced.CheckSubsystem("sftp").Allowed())
 }
 
 func TestCommandEvent_MarshalLogObject(t *testing.T) {

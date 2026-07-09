@@ -175,10 +175,12 @@ func (c *SSHChannelPair) serve() {
 				// access-policy denial (the client tears down once its request is
 				// refused), so unwind promptly instead of waiting out the timeout.
 				logger.Debug("Source requests finished before session start")
+				c.closeChannels(logger)
 
 				return
 			case <-time.After(sessionStartTimeout):
 				logger.Error("Timeout waiting for source session to start")
+				c.closeChannels(logger)
 
 				return
 			}
@@ -215,8 +217,12 @@ func (c *SSHChannelPair) serve() {
 		// Seam B, T2/T3: tap the downstream→upstream input stream to reconstruct
 		// typed commands for audit and, when detect-and-kill is configured,
 		// termination. Nil interactive config leaves the input stream untapped
-		// (default off), preserving stock behavior.
-		if c.sshChannelCtx.interactive != nil {
+		// (default off), preserving stock behavior. A forceCommand-pinned session
+		// is rewritten upstream to a single exec, so its keystrokes are not a shell
+		// command line — tapping it would emit misleading interactive_command
+		// events (and spuriously kill under T3), so skip the tap in that case.
+		forced := c.sshChannelCtx.commandRules != nil && c.sshChannelCtx.commandRules.ForceCommand != ""
+		if c.sshChannelCtx.interactive != nil && !forced {
 			inputProcessor = accesspolicy.NewInteractiveMonitor(
 				logger,
 				c.sshChannelCtx.interactive,
@@ -250,6 +256,24 @@ func (c *SSHChannelPair) serve() {
 	}
 
 	copier.start()
+}
+
+// closeChannels tears down both ends of the pair. It is used on the early-return
+// paths — a client disconnect before any session started, or the session-start
+// timeout — where the bidirectional copier (the normal owner of channel teardown)
+// never runs. Without this, the upstream channel opened by forwardChannels and its
+// request-handler goroutine would linger until the whole SSH connection closes;
+// the T1 command-control denial exercises this path on every refused session.
+// Double-closes are expected (the peer may already have closed) and logged at
+// debug.
+func (c *SSHChannelPair) closeChannels(logger *zap.Logger) {
+	if err := c.targetChannel.Close(); err != nil {
+		logger.Debug("Failed to close target channel on teardown", zap.Error(err))
+	}
+
+	if err := c.sourceChannel.Close(); err != nil {
+		logger.Debug("Failed to close source channel on teardown", zap.Error(err))
+	}
 }
 
 // killSession returns the T3 termination callback for the interactive monitor.

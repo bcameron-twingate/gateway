@@ -43,6 +43,9 @@ const (
 	CommandDeniedShell CommandOutcome = "shell_disabled"
 	// CommandDeniedSftp denies the sftp subsystem because allowSftp is false.
 	CommandDeniedSftp CommandOutcome = "sftp_disabled"
+	// CommandDeniedSubsystem denies a subsystem request because the persona pins
+	// the session to a forceCommand, which a subsystem would bypass.
+	CommandDeniedSubsystem CommandOutcome = "subsystem_disabled"
 	// CommandDeniedPattern denies an exec command matched by a deny pattern.
 	CommandDeniedPattern CommandOutcome = "denied_by_pattern"
 	// CommandDeniedNotAllowed denies an exec command absent from a non-empty
@@ -169,9 +172,15 @@ func (r *CommandRules) CheckInteractive(line string) CommandCheck {
 	return CommandCheck{Outcome: CommandAllowed}
 }
 
-// CheckSubsystem evaluates a subsystem request. Only the sftp subsystem is gated
-// at T1; all others are permitted.
+// CheckSubsystem evaluates a subsystem request. A forceCommand pins the session
+// to a single program, so any subsystem (sftp or otherwise) is denied — it would
+// otherwise be an unrestricted escape hatch around the pin. Absent a
+// forceCommand, only the sftp subsystem is gated at T1; all others are permitted.
 func (r *CommandRules) CheckSubsystem(name string) CommandCheck {
+	if r.ForceCommand != "" {
+		return CommandCheck{Outcome: CommandDeniedSubsystem}
+	}
+
 	if name == subsystemSftp && !r.AllowSftp {
 		return CommandCheck{Outcome: CommandDeniedSftp}
 	}

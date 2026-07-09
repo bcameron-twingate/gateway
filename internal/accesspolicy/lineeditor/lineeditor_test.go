@@ -112,6 +112,23 @@ func TestEditor_Reconstruction(t *testing.T) {
 			want: []string{"ac"},
 		},
 		{
+			// ESC[<n>D must move the cursor by n, not by 1 — otherwise a crafted
+			// sequence desyncs the reconstruction from the real line.
+			name: "csi parameterized left honors the repeat count",
+			in:   "ls -l" + esc + "[3D" + "X\r",
+			want: []string{"lsX -l"},
+		},
+		{
+			name: "csi parameterized right honors the repeat count",
+			in:   "abcd" + esc + "[H" + esc + "[2C" + "X\r",
+			want: []string{"abXcd"},
+		},
+		{
+			name: "csi bare home moves to start of line",
+			in:   "world" + esc + "[H" + "hello \r",
+			want: []string{"hello world"},
+		},
+		{
 			name: "empty enter yields empty line",
 			in:   "\r",
 			want: []string{""},
@@ -139,6 +156,8 @@ func TestEditor_ImperfectFlag(t *testing.T) {
 		{name: "down-arrow history marks imperfect", in: esc + "[B" + "\r", wantImperfect: true},
 		{name: "bracketed paste marks imperfect", in: esc + "[200~" + "rm -rf /" + esc + "[201~" + "\r", wantImperfect: true},
 		{name: "unknown escape marks imperfect", in: "x" + esc + "Z" + "\r", wantImperfect: true},
+		{name: "parameterized cursor position marks imperfect", in: "x" + esc + "[10;20H" + "\r", wantImperfect: true},
+		{name: "parameterized left move stays perfect", in: "abc" + esc + "[2D" + "\r", wantImperfect: false},
 	}
 
 	for _, tt := range tests {

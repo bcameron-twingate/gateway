@@ -103,7 +103,12 @@ func NewProxy(config *gatewayconfig.Config, registry *prometheus.Registry, logge
 
 		sshProxy = sshhandler.NewProxy(*sshConfig)
 
-		accesspolicy.RegisterInteractiveMetrics(metrics.Namespace, registry)
+		// Interactive-interception metrics belong to the opt-in access-policy
+		// feature, so register them only when that section is configured. A stock
+		// SSH config exposes exactly the upstream metric set.
+		if config.SSH.Access != nil {
+			accesspolicy.RegisterInteractiveMetrics(metrics.Namespace, registry)
+		}
 	}
 
 	sessionrecorder.RegisterRecordedSessionMetrics(metrics.Namespace, registry)

@@ -89,8 +89,9 @@ type InteractiveMonitor struct {
 
 // NewInteractiveMonitor builds a monitor for one interactive shell session. When
 // enforcement is detect-and-kill, a reconstructed line matching a deny pattern in
-// rules invokes kill exactly once. rules may be nil (no deny patterns); kill may
-// be nil (audit only).
+// rules invokes kill exactly once. cfg must be non-nil (the caller attaches the
+// monitor only when the opt-in interactive block is present). rules may be nil (no
+// deny patterns); kill may be nil (audit only).
 func NewInteractiveMonitor(logger *zap.Logger, cfg *InteractiveConfig, rules *CommandRules, shellUser, policyName string, kill func(reason string)) *InteractiveMonitor {
 	monitor := &InteractiveMonitor{
 		rules:       rules,

@@ -16,6 +16,11 @@
 // consumer knows the text may diverge from what the shell actually executed.
 package lineeditor
 
+import (
+	"strconv"
+	"strings"
+)
+
 // Control and editing byte values recognized by the editor. Values follow the
 // conventional terminal encodings; DEL (0x7f) and BS (0x08) are both treated as
 // backspace since terminals disagree on which the Backspace key sends.
@@ -213,12 +218,56 @@ func (e *Editor) inCSI(b byte) {
 
 func (e *Editor) dispatchCSI(final byte, params string) {
 	switch final {
-	case 'C', 'D', 'H', 'F', 'A', 'B':
-		e.applyCursorKey(final)
+	case 'C': // cursor right, honoring the repeat count (ESC[<n>C)
+		e.moveCursor(csiCount(params))
+	case 'D': // cursor left, honoring the repeat count (ESC[<n>D)
+		e.moveCursor(-csiCount(params))
+	case 'H', 'F':
+		// A bare Home/End we can model. A parameterized form (ESC[<row>;<col>H)
+		// addresses the screen rather than the line and cannot be modeled from the
+		// input stream, so flag the reconstruction as imperfect instead of guessing.
+		if params == "" {
+			e.applyCursorKey(final)
+		} else {
+			e.imperfect = true
+		}
 	case '~':
 		e.dispatchTilde(params)
 	default:
+		// Up/down arrows (A/B, history recall) and any unmodeled final byte may
+		// change the visible line in ways we cannot observe from the input stream.
 		e.imperfect = true
+	}
+}
+
+// csiCount returns the repeat count encoded in a CSI parameter string, defaulting
+// to 1 (the VT100 convention) when the parameter is absent or malformed. Only the
+// first parameter is consulted; cursor-move sequences carry at most one.
+func csiCount(params string) int {
+	if params == "" {
+		return 1
+	}
+
+	first, _, _ := strings.Cut(params, ";")
+
+	n, err := strconv.Atoi(first)
+	if err != nil || n < 1 {
+		return 1
+	}
+
+	return n
+}
+
+// moveCursor shifts the cursor by delta (negative is left), clamped to the buffer.
+func (e *Editor) moveCursor(delta int) {
+	e.cursor += delta
+
+	if e.cursor < 0 {
+		e.cursor = 0
+	}
+
+	if e.cursor > len(e.buf) {
+		e.cursor = len(e.buf)
 	}
 }
 

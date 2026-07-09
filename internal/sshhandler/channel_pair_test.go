@@ -355,17 +355,76 @@ func TestSSHChannelPair_serve_SessionStartTimeout(t *testing.T) {
 			t.Fatal("serve() did not complete within timeout")
 		}
 
-		// Close channels for cleanup
-		_ = targetChannel.Close()
+		// serve must tear down both channels on the timeout path; otherwise the
+		// upstream channel and its request-handler goroutine leak for the life of
+		// the connection.
+		assert.True(t, sourceChannel.IsClosed(), "serve closes the source channel on timeout")
+		assert.True(t, targetChannel.IsClosed(), "serve closes the target channel on timeout")
 
+		// Close request channels for cleanup (channels themselves already closed).
 		close(targetRequests)
-
-		_ = sourceChannel.Close()
-
 		close(sourceRequests)
 
 		// Verify expectations - recorder should never have been created
 		mockRecorderFactory.AssertExpectations(t)
+	})
+}
+
+// TestSSHChannelPair_serve_ClosesChannelsOnEarlyTeardown covers the path a T1
+// command denial reaches: the client's session-start request is refused, so it
+// tears down before any session starts. serve must close both channels rather
+// than leaving the upstream channel (and its request-handler goroutine) dangling.
+func TestSSHChannelPair_serve_ClosesChannelsOnEarlyTeardown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sourceChannel := NewMockChannel()
+		targetChannel := NewMockChannel()
+
+		sourceRequests := make(chan Request)
+		targetRequests := make(chan Request)
+
+		channelPair := NewSSHChannelPair(
+			zap.NewNop(),
+			&sshChannelContext{
+				sshContext:  testSSHContext,
+				channelID:   "test-channel-id",
+				channelType: "session",
+				sourceLabel: "downstream",
+				targetLabel: "upstream",
+			},
+			"testuser",
+			sourceChannel,
+			sourceRequests,
+			targetChannel,
+			targetRequests,
+		)
+
+		done := make(chan struct{})
+
+		go func() {
+			defer close(done)
+
+			channelPair.serve()
+		}()
+
+		// The client's request stream closes before any shell/exec/subsystem
+		// started (the state after a denial + client teardown).
+		close(sourceRequests)
+
+		synctest.Wait()
+
+		select {
+		case <-done:
+		default:
+			t.Fatal("serve() did not unwind after the source stream closed")
+		}
+
+		assert.True(t, sourceChannel.IsClosed(), "serve closes the source channel on early teardown")
+		assert.True(t, targetChannel.IsClosed(), "serve closes the target channel on early teardown")
+
+		// Release the target request-handler goroutine.
+		close(targetRequests)
+
+		synctest.Wait()
 	})
 }
 
@@ -518,6 +577,64 @@ func TestSSHChannelPair_serve_InteractiveDisabledDoesNotKill(t *testing.T) {
 		}
 
 		// Clean up: close the channels ourselves since nothing terminated them.
+		_ = targetChannel.Close()
+		_ = sourceChannel.Close()
+
+		close(sourceRequests)
+		close(targetRequests)
+
+		synctest.Wait()
+		<-done
+	})
+}
+
+func TestSSHChannelPair_serve_ForceCommandSkipsInteractiveTap(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// A persona pinned to a forceCommand runs as a single upstream exec, so its
+		// keystrokes are not a shell command line. The input tap must be skipped —
+		// otherwise it would emit misleading interactive_command events and, under
+		// detect-and-kill, spuriously terminate the session.
+		engine := accesspolicy.NewEngine(&accesspolicy.AccessConfig{Policies: []accesspolicy.Policy{{
+			Name:  "personas",
+			Match: accesspolicy.MatchConfig{Users: []string{"ben@corp"}},
+			OsUsers: []accesspolicy.OsUser{{
+				Name:         "ubuntu",
+				ForceCommand: "/usr/bin/menu",
+				Commands:     accesspolicy.CommandRuleSet{Deny: []string{"rm -rf *"}},
+			}},
+			DefaultOsUser: "ubuntu",
+			Interactive: &accesspolicy.InteractiveConfig{
+				Experimental: true,
+				Enforcement:  accesspolicy.EnforcementDetectAndKill,
+			},
+		}}})
+		decision := engine.Resolve(accesspolicy.Request{SSOUser: "ben@corp", RequestedUser: "ubuntu"})
+
+		ctx := &sshContext{
+			id: "test-session-id", username: "ubuntu", clientVersion: "SSH-2.0-test",
+			commandRules: decision.CommandRules(), interactive: decision.Interactive(),
+			policyName: "personas", ssoUser: "ben@corp",
+		}
+
+		sourceChannel := NewMockChannel()
+		targetChannel := NewMockChannel()
+
+		done, sourceRequests, targetRequests := startShellSession(t, ctx, sourceChannel, targetChannel)
+
+		// A command that would be denied under T3 is typed, but the pinned session
+		// is not tapped, so nothing is reconstructed or killed.
+		sourceChannel.SetData([]byte("rm -rf /\r"))
+		synctest.Wait()
+
+		assert.NotContains(t, string(sourceChannel.GetWrittenData()), "terminated by access policy",
+			"a forceCommand-pinned session is not interactively tapped, so no T3 kill occurs")
+
+		select {
+		case <-done:
+			t.Fatal("serve() terminated a forceCommand session that should not be tapped")
+		default:
+		}
+
 		_ = targetChannel.Close()
 		_ = sourceChannel.Close()
 

@@ -142,7 +142,10 @@ func (p *SSHProxy) Start(ctx context.Context, listener net.Listener) error {
 		// Serve SSH connection in a separate goroutine
 		go func() {
 			err := p.serveConn(ctx, conn.(connect.Conn))
-			if err != nil {
+			// A policy rejection is an expected authz outcome, already recorded at
+			// Warn plus a structured authz_decision event inside serveConn; do not
+			// re-log it here as a proxy failure.
+			if err != nil && !errors.Is(err, errAccessRejected) {
 				p.config.logger.Error("Failed to serve SSH connection", zap.Error(err))
 			}
 		}()

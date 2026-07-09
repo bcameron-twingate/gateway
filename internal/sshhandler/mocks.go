@@ -217,6 +217,14 @@ func (m *MockChannel) Close() error {
 	return nil
 }
 
+// IsClosed reports whether Close (or TriggerEOF) has been called on the channel.
+func (m *MockChannel) IsClosed() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	return m.closed
+}
+
 func (m *MockChannel) CloseWrite() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
