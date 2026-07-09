@@ -11,6 +11,7 @@ package accesspolicy
 import (
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // Provisioning modes and interactive enforcement tiers used in the config
@@ -33,6 +34,7 @@ var (
 	ErrDuplicateOsUser     = errors.New("duplicate osUser name in policy")
 	ErrDefaultOsUser       = errors.New("defaultOsUser must reference a defined osUser")
 	ErrInvalidResource     = errors.New("invalid resource match pattern")
+	ErrEmptyCommandPattern = errors.New("command pattern must not be empty")
 	ErrProvisioningMode    = errors.New("provisioning mode must be 'keep' or 'drop'")
 	ErrEnforcement         = errors.New("interactive enforcement must be 'audit' or 'detect-and-kill'")
 	ErrT3NeedsExperimental = errors.New("interactive enforcement 'detect-and-kill' requires experimental: true")
@@ -198,6 +200,10 @@ func (p *Policy) validateOsUsers() error {
 			return fmt.Errorf("%w: %q", ErrDuplicateOsUser, name)
 		}
 
+		if err := p.OsUsers[i].Commands.validate(); err != nil {
+			return fmt.Errorf("osUser %q: %w", name, err)
+		}
+
 		seen[name] = struct{}{}
 	}
 
@@ -207,6 +213,25 @@ func (p *Policy) validateOsUsers() error {
 
 	if _, ok := seen[p.DefaultOsUser]; !ok {
 		return fmt.Errorf("%w: %q", ErrDefaultOsUser, p.DefaultOsUser)
+	}
+
+	return nil
+}
+
+// validate rejects empty command patterns, which are almost always a config
+// typo (an empty allow pattern permits only the empty command; an empty deny
+// pattern denies only it), so failing loudly at load beats silent surprise.
+func (s CommandRuleSet) validate() error {
+	for _, pattern := range s.Allow {
+		if strings.TrimSpace(pattern) == "" {
+			return fmt.Errorf("%w (allow)", ErrEmptyCommandPattern)
+		}
+	}
+
+	for _, pattern := range s.Deny {
+		if strings.TrimSpace(pattern) == "" {
+			return fmt.Errorf("%w (deny)", ErrEmptyCommandPattern)
+		}
 	}
 
 	return nil

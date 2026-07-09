@@ -50,6 +50,17 @@ type Decision struct {
 	ResolvedUser string
 	// Resource is the target resource address from the request.
 	Resource string
+
+	// rules is the resolved command-control ruleset for ResolvedUser, populated
+	// for matched and fallback outcomes and consumed at the enforcement seam. It
+	// is nil for NoMatch and Rejected (no session is established).
+	rules *CommandRules
+}
+
+// CommandRules returns the resolved command-control ruleset for the connection,
+// or nil when no policy matched (stock behavior) or the connection was rejected.
+func (d Decision) CommandRules() *CommandRules {
+	return d.rules
 }
 
 // Matched reports whether a policy matched and produced a resolved OS user.
@@ -88,11 +99,29 @@ func (d Decision) MarshalLogObject(enc zapcore.ObjectEncoder) error {
 // Engine resolves connections against a set of access policies.
 type Engine struct {
 	config *AccessConfig
+	// rules indexes the resolved command-control ruleset for every persona,
+	// keyed by policy pointer then osUser name. It is built once at construction
+	// so gate resolution and preset expansion happen off the connection path.
+	rules map[*Policy]map[string]*CommandRules
 }
 
-// NewEngine constructs an Engine over the given non-nil access config.
+// NewEngine constructs an Engine over the given non-nil access config,
+// precompiling each persona's command-control ruleset.
 func NewEngine(config *AccessConfig) *Engine {
-	return &Engine{config: config}
+	rules := make(map[*Policy]map[string]*CommandRules, len(config.Policies))
+
+	for i := range config.Policies {
+		policy := &config.Policies[i]
+		personaRules := make(map[string]*CommandRules, len(policy.OsUsers))
+
+		for j := range policy.OsUsers {
+			personaRules[policy.OsUsers[j].Name] = policy.commandRules(&policy.OsUsers[j])
+		}
+
+		rules[policy] = personaRules
+	}
+
+	return &Engine{config: config, rules: rules}
 }
 
 // Resolve maps the request's identity and resource to an OS user via the first
@@ -117,6 +146,7 @@ func (e *Engine) Resolve(req Request) Decision {
 	if policy.hasOsUser(req.RequestedUser) {
 		decision.Outcome = OutcomeMatched
 		decision.ResolvedUser = req.RequestedUser
+		decision.rules = e.rulesFor(policy, req.RequestedUser)
 
 		return decision
 	}
@@ -129,6 +159,18 @@ func (e *Engine) Resolve(req Request) Decision {
 
 	decision.Outcome = OutcomeFallback
 	decision.ResolvedUser = policy.DefaultOsUser
+	decision.rules = e.rulesFor(policy, policy.DefaultOsUser)
 
 	return decision
+}
+
+// rulesFor returns the precompiled command-control ruleset for a persona under
+// a policy, or nil when the persona has no entry (which cannot happen for a
+// resolved decision, since resolution only yields defined personas).
+func (e *Engine) rulesFor(policy *Policy, osUser string) *CommandRules {
+	if personaRules, ok := e.rules[policy]; ok {
+		return personaRules[osUser]
+	}
+
+	return nil
 }

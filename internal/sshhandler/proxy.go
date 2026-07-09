@@ -231,6 +231,12 @@ func (p *SSHProxy) serveConn(ctx context.Context, conn connect.Conn) error {
 		if decision.Matched() {
 			upstream.username = decision.ResolvedUser
 			sshCtx.username = decision.ResolvedUser
+			// Carry the resolved command-control ruleset to the channel-request
+			// enforcement seam (Seam B). Nil for no-match, so stock connections
+			// forward requests unchanged.
+			sshCtx.commandRules = decision.CommandRules()
+			sshCtx.policyName = decision.PolicyName
+			sshCtx.ssoUser = claims.User.Username
 		}
 	}
 

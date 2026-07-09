@@ -7,6 +7,8 @@ import (
 	"maps"
 
 	"github.com/google/uuid"
+
+	"gateway/internal/accesspolicy"
 )
 
 // sshContext carries connection-level SSH metadata for audit logging.
@@ -15,6 +17,16 @@ type sshContext struct {
 	username      string
 	clientVersion string
 	serverVersion string
+
+	// Access-policy enforcement state, populated in serveConn only when the
+	// opt-in ssh.access section matched this connection. commandRules is nil for
+	// stock (no-access) connections, in which case the request handler forwards
+	// channel requests exactly as upstream. policyName and ssoUser enrich the L14
+	// authz_command events emitted at the enforcement seam. These fields are
+	// deliberately absent from baseFields() so they never leak into audit logs.
+	commandRules *accesspolicy.CommandRules
+	policyName   string
+	ssoUser      string
 }
 
 func (s *sshContext) baseFields() map[string]any {

@@ -127,6 +127,11 @@ func (c *SSHChannelPair) serve() {
 				logger.Error("failed to write resize event", zap.Error(err))
 			}
 		},
+		// Seam B: the source (downstream→upstream) handler enforces the resolved
+		// access-policy command controls. Both are nil for stock connections, so
+		// requests forward exactly as upstream.
+		commandRules:  c.sshChannelCtx.commandRules,
+		clientChannel: c.sourceChannel,
 	}
 	sourceSessionSignals := sourceRequestHandler.handleRequests()
 
@@ -153,16 +158,32 @@ func (c *SSHChannelPair) serve() {
 	var command string
 
 	if c.sshChannelCtx.channelType == "session" {
-		// Wait for session to start from source prior to starting the data copying
+		// Wait for session to start from source prior to starting the data copying.
+		// A buffered started signal is preferred over finished so a fast
+		// exec-then-close does not race the finished signal and drop a valid
+		// session.
 		select {
 		case command = <-sourceSessionSignals.started:
-			logger.Debug("Source session started", zap.String("command", command))
-			asciinemaHeader.Command = command
-		case <-time.After(sessionStartTimeout):
-			logger.Error("Timeout waiting for source session to start")
+		default:
+			select {
+			case command = <-sourceSessionSignals.started:
+			case <-sourceSessionSignals.finished:
+				// The source request stream closed before any session started.
+				// This happens on a clean client disconnect and after an
+				// access-policy denial (the client tears down once its request is
+				// refused), so unwind promptly instead of waiting out the timeout.
+				logger.Debug("Source requests finished before session start")
 
-			return
+				return
+			case <-time.After(sessionStartTimeout):
+				logger.Error("Timeout waiting for source session to start")
+
+				return
+			}
 		}
+
+		logger.Debug("Source session started", zap.String("command", command))
+		asciinemaHeader.Command = command
 	}
 
 	var processor io.Writer
