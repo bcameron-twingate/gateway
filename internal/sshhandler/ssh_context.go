@@ -27,6 +27,12 @@ type sshContext struct {
 	commandRules *accesspolicy.CommandRules
 	policyName   string
 	ssoUser      string
+
+	// interactive is the matched policy's interactive-interception config,
+	// consumed by the input tap on an interactive shell channel. It is nil for
+	// stock connections and for policies without an interactive block, in which
+	// case the input stream is not tapped (T2/T3 default off).
+	interactive *accesspolicy.InteractiveConfig
 }
 
 func (s *sshContext) baseFields() map[string]any {

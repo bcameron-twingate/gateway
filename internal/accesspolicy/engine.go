@@ -55,12 +55,24 @@ type Decision struct {
 	// for matched and fallback outcomes and consumed at the enforcement seam. It
 	// is nil for NoMatch and Rejected (no session is established).
 	rules *CommandRules
+
+	// interactive is the matched policy's interactive-interception config,
+	// populated for matched and fallback outcomes and consumed by the input tap.
+	// It is nil when the policy omits the interactive block (T2/T3 disabled).
+	interactive *InteractiveConfig
 }
 
 // CommandRules returns the resolved command-control ruleset for the connection,
 // or nil when no policy matched (stock behavior) or the connection was rejected.
 func (d Decision) CommandRules() *CommandRules {
 	return d.rules
+}
+
+// Interactive returns the matched policy's interactive-interception config, or
+// nil when no policy matched or the matched policy omits the interactive block
+// (in which case interactive interception stays off).
+func (d Decision) Interactive() *InteractiveConfig {
+	return d.interactive
 }
 
 // Matched reports whether a policy matched and produced a resolved OS user.
@@ -142,6 +154,7 @@ func (e *Engine) Resolve(req Request) Decision {
 	}
 
 	decision.PolicyName = policy.Name
+	decision.interactive = policy.Interactive
 
 	if policy.hasOsUser(req.RequestedUser) {
 		decision.Outcome = OutcomeMatched
@@ -153,6 +166,7 @@ func (e *Engine) Resolve(req Request) Decision {
 
 	if e.config.StrictUserMatch {
 		decision.Outcome = OutcomeRejected
+		decision.interactive = nil
 
 		return decision
 	}

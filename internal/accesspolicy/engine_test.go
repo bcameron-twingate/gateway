@@ -114,6 +114,43 @@ func TestEngine_Resolve_FirstMatchWins(t *testing.T) {
 	assert.Equal(t, "sre", decision.ResolvedUser)
 }
 
+func TestEngine_Resolve_InteractiveConfig(t *testing.T) {
+	interactive := &InteractiveConfig{Experimental: true, Enforcement: EnforcementDetectAndKill}
+
+	policy := personaPolicy()
+	policy.Interactive = interactive
+
+	engine := NewEngine(&AccessConfig{Policies: []Policy{policy}})
+
+	t.Run("matched carries the policy interactive config", func(t *testing.T) {
+		decision := engine.Resolve(Request{SSOUser: "ben@corp", Resource: "10.0.0.5", RequestedUser: "ben-admin"})
+		assert.Same(t, interactive, decision.Interactive())
+	})
+
+	t.Run("fallback carries the policy interactive config", func(t *testing.T) {
+		decision := engine.Resolve(Request{SSOUser: "ben@corp", Resource: "10.0.0.5", RequestedUser: "unknown"})
+		assert.Same(t, interactive, decision.Interactive())
+	})
+
+	t.Run("no match carries no interactive config", func(t *testing.T) {
+		decision := engine.Resolve(Request{SSOUser: "eve@corp", Resource: "10.0.0.5", RequestedUser: "ubuntu"})
+		assert.Nil(t, decision.Interactive())
+	})
+
+	t.Run("strict rejection carries no interactive config", func(t *testing.T) {
+		strict := NewEngine(&AccessConfig{StrictUserMatch: true, Policies: []Policy{policy}})
+		decision := strict.Resolve(Request{SSOUser: "ben@corp", Resource: "10.0.0.5", RequestedUser: "unknown"})
+		assert.Equal(t, OutcomeRejected, decision.Outcome)
+		assert.Nil(t, decision.Interactive())
+	})
+}
+
+func TestEngine_Resolve_InteractiveNilWhenPolicyOmitsBlock(t *testing.T) {
+	engine := NewEngine(&AccessConfig{Policies: []Policy{personaPolicy()}})
+	decision := engine.Resolve(Request{SSOUser: "ben@corp", Resource: "10.0.0.5", RequestedUser: "ben-admin"})
+	assert.Nil(t, decision.Interactive(), "a policy without an interactive block leaves T2/T3 off")
+}
+
 func TestDecision_MatchedAndRejected(t *testing.T) {
 	assert.True(t, Decision{Outcome: OutcomeMatched}.Matched())
 	assert.True(t, Decision{Outcome: OutcomeFallback}.Matched())

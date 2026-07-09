@@ -18,6 +18,7 @@ import (
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
 
+	"gateway/internal/accesspolicy"
 	gatewayconfig "gateway/internal/config"
 	"gateway/internal/connect"
 	"gateway/internal/httpproxy"
@@ -101,6 +102,8 @@ func NewProxy(config *gatewayconfig.Config, registry *prometheus.Registry, logge
 		}
 
 		sshProxy = sshhandler.NewProxy(*sshConfig)
+
+		accesspolicy.RegisterInteractiveMetrics(metrics.Namespace, registry)
 	}
 
 	sessionrecorder.RegisterRecordedSessionMetrics(metrics.Namespace, registry)

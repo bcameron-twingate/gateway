@@ -151,6 +151,24 @@ func (r *CommandRules) CheckExec(command string) CommandCheck {
 	return r.evalPatterns(command)
 }
 
+// CheckInteractive evaluates a command line reconstructed from an interactive
+// shell's input stream (the T2/T3 tier) against the deny patterns only. The
+// allow list is deliberately not applied here: an allow list is meaningful for
+// discrete exec requests, but on a live shell it would flag ordinary navigation
+// (cd, ls, editors) as violations. deny wins, mirroring T1's CheckExec, so a
+// pattern that blocks `sudo *` at exec also trips on a typed `sudo` line.
+func (r *CommandRules) CheckInteractive(line string) CommandCheck {
+	normalized := strings.TrimLeft(line, " \t")
+
+	for _, pattern := range r.deny {
+		if glob.Glob(pattern, normalized) {
+			return CommandCheck{Outcome: CommandDeniedPattern, Pattern: pattern}
+		}
+	}
+
+	return CommandCheck{Outcome: CommandAllowed}
+}
+
 // CheckSubsystem evaluates a subsystem request. Only the sftp subsystem is gated
 // at T1; all others are permitted.
 func (r *CommandRules) CheckSubsystem(name string) CommandCheck {

@@ -237,6 +237,10 @@ func (p *SSHProxy) serveConn(ctx context.Context, conn connect.Conn) error {
 			sshCtx.commandRules = decision.CommandRules()
 			sshCtx.policyName = decision.PolicyName
 			sshCtx.ssoUser = claims.User.Username
+			// Carry the interactive-interception config to the input tap (Seam B,
+			// T2/T3). Nil when the policy omits the interactive block, so the input
+			// stream is left untapped.
+			sshCtx.interactive = decision.Interactive()
 		}
 	}
 

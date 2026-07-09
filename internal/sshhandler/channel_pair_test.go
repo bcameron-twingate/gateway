@@ -14,6 +14,7 @@ import (
 	"go.uber.org/zap"
 	"golang.org/x/crypto/ssh"
 
+	"gateway/internal/accesspolicy"
 	"gateway/internal/sessionrecorder"
 )
 
@@ -365,5 +366,165 @@ func TestSSHChannelPair_serve_SessionStartTimeout(t *testing.T) {
 
 		// Verify expectations - recorder should never have been created
 		mockRecorderFactory.AssertExpectations(t)
+	})
+}
+
+// interactiveDecision resolves a policy that denies "rm -rf *" for the ubuntu
+// persona under the given interactive config, returning the resolved command
+// rules and interactive config for wiring into an sshChannelContext.
+func interactiveDecision(t *testing.T, interactive *accesspolicy.InteractiveConfig) (*accesspolicy.CommandRules, *accesspolicy.InteractiveConfig) {
+	t.Helper()
+
+	engine := accesspolicy.NewEngine(&accesspolicy.AccessConfig{Policies: []accesspolicy.Policy{{
+		Name:  "personas",
+		Match: accesspolicy.MatchConfig{Users: []string{"ben@corp"}},
+		OsUsers: []accesspolicy.OsUser{{
+			Name:     "ubuntu",
+			Commands: accesspolicy.CommandRuleSet{Deny: []string{"rm -rf *"}},
+		}},
+		DefaultOsUser: "ubuntu",
+		Interactive:   interactive,
+	}}})
+
+	decision := engine.Resolve(accesspolicy.Request{SSOUser: "ben@corp", RequestedUser: "ubuntu"})
+
+	return decision.CommandRules(), decision.Interactive()
+}
+
+// startShellSession drives a channel pair through pty-req + shell so the input
+// tap and recorder are active, returning once the shell session has started.
+func startShellSession(t *testing.T, ctx *sshContext, sourceChannel, targetChannel *MockChannel) (done chan struct{}, sourceRequests, targetRequests chan Request) {
+	t.Helper()
+
+	sourceRequests = make(chan Request)
+	targetRequests = make(chan Request)
+
+	mockRecorderFactory := &mockSessionRecorderFactory{}
+	mockRec := &mockRecorder{}
+	mockRecorderFactory.On("NewRecorder", mock.Anything).Return(mockRec)
+	mockRec.On("WriteHeader", mock.Anything).Return(nil)
+	mockRec.On("Stop").Return()
+
+	channelPair := NewSSHChannelPair(
+		zap.NewNop(),
+		&sshChannelContext{
+			sshContext:  ctx,
+			channelID:   "test-channel-id",
+			channelType: "session",
+			sourceLabel: "downstream",
+			targetLabel: "upstream",
+		},
+		"ubuntu",
+		sourceChannel,
+		sourceRequests,
+		targetChannel,
+		targetRequests,
+	)
+	channelPair.recorderFactory = mockRecorderFactory
+
+	doneCh := make(chan struct{})
+	done = doneCh
+
+	go func() {
+		defer close(doneCh)
+
+		channelPair.serve()
+	}()
+
+	ptyRequest := &mockSSHRequest{Type: "pty-req", Payload: ssh.Marshal(ptyReq{WidthColumns: 80, HeightRows: 24}), WantReply: true}
+	ptyRequest.On("Reply", true, []byte(nil)).Return(nil)
+
+	sourceRequests <- ptyRequest
+
+	shellRequest := &mockSSHRequest{Type: "shell", Payload: []byte{}, WantReply: true}
+	shellRequest.On("Reply", true, []byte(nil)).Return(nil)
+
+	sourceRequests <- shellRequest
+
+	synctest.Wait()
+
+	return done, sourceRequests, targetRequests
+}
+
+func TestSSHChannelPair_serve_InteractiveDetectAndKillTerminates(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rules, interactive := interactiveDecision(t, &accesspolicy.InteractiveConfig{
+			Experimental: true,
+			Enforcement:  accesspolicy.EnforcementDetectAndKill,
+		})
+
+		ctx := &sshContext{
+			id: "test-session-id", username: "ubuntu", clientVersion: "SSH-2.0-test",
+			commandRules: rules, interactive: interactive, policyName: "personas", ssoUser: "ben@corp",
+		}
+
+		sourceChannel := NewMockChannel()
+		targetChannel := NewMockChannel()
+
+		done, sourceRequests, targetRequests := startShellSession(t, ctx, sourceChannel, targetChannel)
+
+		// The client types a denied command. The input tap reconstructs it,
+		// matches the deny pattern, and terminates the session.
+		sourceChannel.SetData([]byte("rm -rf /\r"))
+		synctest.Wait()
+
+		assert.Contains(t, string(sourceChannel.GetWrittenData()), "terminated by access policy",
+			"T3 writes a termination notice to the client")
+		// Best-effort: the input is still forwarded upstream before the kill lands.
+		assert.Contains(t, string(targetChannel.GetWrittenData()), "rm -rf /")
+
+		// The kill closed both channels, so serve unwinds on its own.
+		close(sourceRequests)
+		close(targetRequests)
+
+		synctest.Wait()
+
+		select {
+		case <-done:
+		default:
+			t.Fatal("serve() did not complete after T3 termination")
+		}
+	})
+}
+
+func TestSSHChannelPair_serve_InteractiveDisabledDoesNotKill(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// A matched policy with deny rules but no interactive block: the input
+		// stream is not tapped, so a denied command is not interactively killed
+		// (T2/T3 default off).
+		rules, interactive := interactiveDecision(t, nil)
+		assert.Nil(t, interactive)
+
+		ctx := &sshContext{
+			id: "test-session-id", username: "ubuntu", clientVersion: "SSH-2.0-test",
+			commandRules: rules, interactive: nil, policyName: "personas", ssoUser: "ben@corp",
+		}
+
+		sourceChannel := NewMockChannel()
+		targetChannel := NewMockChannel()
+
+		done, sourceRequests, targetRequests := startShellSession(t, ctx, sourceChannel, targetChannel)
+
+		sourceChannel.SetData([]byte("rm -rf /\r"))
+		synctest.Wait()
+
+		assert.NotContains(t, string(sourceChannel.GetWrittenData()), "terminated by access policy",
+			"with interactive disabled, no interactive kill occurs")
+
+		select {
+		case <-done:
+			t.Fatal("serve() terminated the session with interactive interception disabled")
+		default:
+		}
+
+		// Clean up: close the channels ourselves since nothing terminated them.
+		_ = targetChannel.Close()
+		_ = sourceChannel.Close()
+
+		close(sourceRequests)
+		close(targetRequests)
+
+		synctest.Wait()
+		<-done
 	})
 }
