@@ -28,9 +28,11 @@ The fork's `master` is the integration branch deployed to the `twindemobc` demo 
    only at the narrow seams documented in `claudedocs/TECHNICAL_PLAN.md`.
 3. **Branch discipline.** All feature branches base off upstream `master`, never off each other.
    Cross-feature integration happens only on fork `master`. Each session declares its target
-   branch; verify you are on it before writing code (read-only check — see Git Policy).
+   branch; verify you are on it before writing code, switching to (or creating from the correct
+   base) the declared branch if needed — see Git Policy.
 4. **MPL-2.0 headers** on every new file (linter-enforced).
-5. **No git commands, ever** (see Git Policy).
+5. **Git: all local commands allowed, publishing gated** (see Git Policy). Claude commits, switches
+   branches, and rebases as sessions require; pushing/PRs need explicit user confirmation each time.
 6. **Upstream conventions win.** Where this document and personal/stack defaults conflict with
    the upstream repo's established patterns, upstream patterns win.
 
@@ -42,8 +44,9 @@ At the start of every Claude Code session, use the `task-orchestrator` agent to:
 2. Read the current session file from `claudedocs/sessions/` (check `claudedocs/SESSIONS.md` overview table
    for the current session number, then open `claudedocs/sessions/NN-slug.md`)
 3. Confirm the session's declared target branch matches the current branch (`git branch
-   --show-current` is the one permitted read-only git command; if it mismatches, STOP and ask
-   the user to switch)
+   --show-current`); if it mismatches, switch to the declared branch — creating it from upstream
+   `master` if it does not yet exist, per the Branch Model — after checking there is no uncommitted
+   work to preserve first
 4. Produce an execution plan before writing any code
 
 **Find sessions:** `ls claudedocs/sessions/` or the overview table in `claudedocs/SESSIONS.md`
@@ -149,16 +152,31 @@ CI's Linux (LF) checkout. Never treat those CRLF-only gci findings as real code 
 
 ## Git Policy
 
-**Claude Code must NEVER run any git command that reads from the network or mutates state.** No
-`git add`, `git commit`, `git push`, `git checkout`, `git rebase`, `git merge`, `git stash`, or
-similar. The single permitted git command is `git branch --show-current` for the Session Start
-branch check. All version control — commits, branch creation, merges to `master`, upstream rebases,
-PRs — is handled manually by the user. At the end of each session, prompt the user to review and
-commit, and provide a suggested conventional-commit message (upstream uses svu + conventional
-commits for versioning: `feat:`, `fix:`, `chore:`, `docs:`, `test:`, `refactor:`, `ci:`).
+**Claude Code may run any git command it needs to manage the local repository — except commands
+that publish to a remote.** Local operations are authorized without asking: `git status`,
+`git add`, `git commit`, `git checkout` / `git switch` (including creating branches),
+`git branch`, `git rebase`, `git merge`, `git stash`, `git reset`, `git cherry-pick`,
+`git fetch`, `git pull`, `git tag` (local), etc. Use them as needed to keep work committed and to
+move between the feature branches as sessions require.
 
-This overrides the upstream repo's "Before Committing" / "PR Creation" AI guidance: run the
-checks, but never commit.
+**Publish operations require explicit user confirmation each time** — never run them autonomously:
+`git push` (including `--force` / `--force-with-lease`), `git push --tags`, deleting or pushing to
+remote branches, or opening PRs (`gh pr create`). When work is ready to publish, propose the exact
+command and wait for the user to approve it.
+
+**At every session boundary, commit the session's work** on the current feature branch with a
+conventional-commit message (upstream uses svu + conventional commits: `feat:`, `fix:`, `chore:`,
+`docs:`, `test:`, `refactor:`, `ci:`). Run `make lint && make test` (via `.claude/scripts/validate.sh`
+on this host) before committing. Then tell the user what was committed and, if the work is ready to
+go out, propose the push command for their approval.
+
+**Guardrails that still hold:** respect the Branch Model — feature branches base off upstream
+`master`, never off each other (§ Branch Model); create a feature branch from the right base rather
+than committing stacked work onto the wrong one. Merges into fork `master` and upstream rebases are
+fine to perform locally when a session calls for them, but confirm with the user before a merge to
+`master` or a history-rewriting rebase of shared history, and always before publishing. This
+overrides the upstream repo's "Before Committing" / "PR Creation" AI guidance for local work; the
+checks still run before every commit.
 
 ## Code Style & Conventions (upstream house rules)
 
