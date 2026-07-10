@@ -30,7 +30,8 @@ The fork's `master` is the integration branch deployed to the `twindemobc` demo 
    Cross-feature integration happens only on fork `master`. Each session declares its target
    branch; verify you are on it before writing code (read-only check — see Git Policy).
 4. **MPL-2.0 headers** on every new file (linter-enforced).
-5. **No git commands, ever** (see Git Policy).
+5. **Git: any local command is fine; publishing, merges to `master`, and shared-history rewrites
+   need approval** (see Git Policy).
 6. **Upstream conventions win.** Where this document and personal/stack defaults conflict with
    the upstream repo's established patterns, upstream patterns win.
 
@@ -149,16 +150,28 @@ CI's Linux (LF) checkout. Never treat those CRLF-only gci findings as real code 
 
 ## Git Policy
 
-**Claude Code must NEVER run any git command that reads from the network or mutates state.** No
-`git add`, `git commit`, `git push`, `git checkout`, `git rebase`, `git merge`, `git stash`, or
-similar. The single permitted git command is `git branch --show-current` for the Session Start
-branch check. All version control — commits, branch creation, merges to `master`, upstream rebases,
-PRs — is handled manually by the user. At the end of each session, prompt the user to review and
-commit, and provide a suggested conventional-commit message (upstream uses svu + conventional
-commits for versioning: `feat:`, `fix:`, `chore:`, `docs:`, `test:`, `refactor:`, `ci:`).
+**Claude Code may run any *local* git command in this fork** — `git add`, `git commit`,
+`git switch`/`checkout` (including creating branches from upstream `master` per the Branch
+Model), `git rebase`, `git merge`, `git stash`, `git reset`, `git fetch`, `git pull`, `git
+branch`, `git status` — using them as sessions require. Preserve any uncommitted work before
+switching branches.
 
-This overrides the upstream repo's "Before Committing" / "PR Creation" AI guidance: run the
-checks, but never commit.
+**Gated — propose the exact command and wait for explicit approval each time:**
+
+- Anything that publishes to a remote: `git push` (incl. `--force`/`--force-with-lease`), pushing
+  tags/branches, opening PRs (`gh pr create`).
+- A merge into the fork's integration branch `master`.
+- A history-rewriting rebase of **shared** history (amending/rebasing your own unpushed commits is
+  fine).
+
+At session end: run `make lint && make test` (via `.claude/scripts/validate.sh` on this host),
+then `git add` + `git commit` on the current feature branch with a conventional-commit message
+ending in the `Co-Authored-By` trailer, and tell the user what was committed. Upstream uses svu +
+conventional commits for versioning (`feat:`, `fix:`, `chore:`, `docs:`, `test:`, `refactor:`,
+`ci:`).
+
+This overrides the upstream repo's "PR Creation" AI guidance: commit locally, but never push or
+open PRs without approval.
 
 ## Code Style & Conventions (upstream house rules)
 
