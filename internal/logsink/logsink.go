@@ -47,6 +47,11 @@ func NewSyncer(cfg config.SinkConfig) (Sink, error) {
 // closers (for flush-on-shutdown). On any sink failure it closes everything
 // already opened and returns the error, so a misconfigured sink fails loudly at
 // startup rather than silently dropping logs later.
+//
+// Each sink core is wrapped to exclude the audit/recording logger subtree (see
+// excludeAuditSubtree): secrets-bearing recorded I/O and audit command lines
+// must never be mirrored to generic file/syslog/HTTP sinks. They still reach
+// stderr and their own dedicated pipeline.
 func BuildCores(
 	sinks []config.SinkConfig,
 	newEncoder func() zapcore.Encoder,
@@ -63,7 +68,8 @@ func BuildCores(
 			return nil, nil, fmt.Errorf("sink[%d] (type: %q): %w", i, sinks[i].Type, err)
 		}
 
-		cores = append(cores, zapcore.NewCore(newEncoder(), zapcore.Lock(syncer), level))
+		core := zapcore.NewCore(newEncoder(), zapcore.Lock(syncer), level)
+		cores = append(cores, excludeAuditSubtree(core))
 		closers = append(closers, syncer)
 	}
 

@@ -81,6 +81,23 @@ func TestLoggingConfigValidate(t *testing.T) {
 			wantErr: ErrInvalidSinkURL,
 		},
 		{
+			name: "http cleartext to loopback IP ok",
+			cfg:  LoggingConfig{Sinks: []SinkConfig{{Type: SinkTypeHTTP, URL: "http://127.0.0.1:9000/ingest"}}},
+		},
+		{
+			name: "http cleartext to localhost ok",
+			cfg:  LoggingConfig{Sinks: []SinkConfig{{Type: SinkTypeHTTP, URL: "http://localhost:9000/ingest"}}},
+		},
+		{
+			name: "http cleartext to IPv6 loopback ok",
+			cfg:  LoggingConfig{Sinks: []SinkConfig{{Type: SinkTypeHTTP, URL: "http://[::1]:9000/ingest"}}},
+		},
+		{
+			name:    "http cleartext to non-loopback host rejected",
+			cfg:     LoggingConfig{Sinks: []SinkConfig{{Type: SinkTypeHTTP, URL: "http://collector.internal/ingest"}}},
+			wantErr: ErrInsecureSinkURL,
+		},
+		{
 			name:    "http sink bearer without token",
 			cfg:     LoggingConfig{Sinks: []SinkConfig{{Type: SinkTypeHTTP, URL: "https://sink.internal", Auth: SinkAuthBearer}}},
 			wantErr: ErrRequired,
@@ -110,6 +127,43 @@ func TestLoggingConfigValidate(t *testing.T) {
 			assert.NoError(t, err)
 		})
 	}
+}
+
+// TestValidateHTTPTokenSources covers the bearer-auth token-source precedence
+// rules that need environment setup, so they live outside the pure table.
+func TestValidateHTTPTokenSources(t *testing.T) {
+	t.Run("tokenEnv set with populated env is valid", func(t *testing.T) {
+		t.Setenv("GATEWAY_TEST_SINK_TOKEN", "s3cret")
+
+		cfg := LoggingConfig{Sinks: []SinkConfig{{
+			Type: SinkTypeHTTP, URL: "https://sink.internal", Auth: SinkAuthBearer,
+			TokenEnv: "GATEWAY_TEST_SINK_TOKEN",
+		}}}
+
+		assert.NoError(t, cfg.Validate())
+	})
+
+	t.Run("tokenEnv referencing empty env fails loud", func(t *testing.T) {
+		t.Setenv("GATEWAY_TEST_SINK_TOKEN", "")
+
+		cfg := LoggingConfig{Sinks: []SinkConfig{{
+			Type: SinkTypeHTTP, URL: "https://sink.internal", Auth: SinkAuthBearer,
+			TokenEnv: "GATEWAY_TEST_SINK_TOKEN",
+		}}}
+
+		err := cfg.Validate()
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrEmptyTokenEnv)
+	})
+
+	t.Run("tokenFile accepted for bearer auth", func(t *testing.T) {
+		cfg := LoggingConfig{Sinks: []SinkConfig{{
+			Type: SinkTypeHTTP, URL: "https://sink.internal", Auth: SinkAuthBearer,
+			TokenFile: "/etc/gateway/token",
+		}}}
+
+		assert.NoError(t, cfg.Validate())
+	})
 }
 
 func TestSinkConfigDefaults(t *testing.T) {

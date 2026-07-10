@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -97,6 +99,127 @@ func TestHTTPSyncerRetriesOnServerError(t *testing.T) {
 
 	assert.GreaterOrEqual(t, attempts.Load(), int32(3), "5xx responses are retried until success")
 	assert.Zero(t, s.dropped.Load())
+}
+
+func TestResolveTokenPrecedence(t *testing.T) {
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	require.NoError(t, os.WriteFile(tokenFile, []byte("  file-token\n"), 0o600))
+
+	tests := []struct {
+		name    string
+		setEnv  bool
+		envVal  string
+		cfg     config.SinkConfig
+		want    string
+		wantErr error
+	}{
+		{
+			name: "not bearer yields empty",
+			cfg:  config.SinkConfig{Auth: "", Token: "ignored"},
+			want: "",
+		},
+		{
+			name:   "tokenEnv wins over file and inline",
+			setEnv: true, envVal: "env-token",
+			cfg:  config.SinkConfig{Auth: config.SinkAuthBearer, TokenEnv: "GATEWAY_TEST_TOK", TokenFile: tokenFile, Token: "inline"},
+			want: "env-token",
+		},
+		{
+			name: "tokenFile wins over inline",
+			cfg:  config.SinkConfig{Auth: config.SinkAuthBearer, TokenFile: tokenFile, Token: "inline"},
+			want: "file-token",
+		},
+		{
+			name: "inline token used as last resort",
+			cfg:  config.SinkConfig{Auth: config.SinkAuthBearer, Token: "inline"},
+			want: "inline",
+		},
+		{
+			name:   "tokenEnv set but env empty errors",
+			setEnv: true, envVal: "",
+			cfg:     config.SinkConfig{Auth: config.SinkAuthBearer, TokenEnv: "GATEWAY_TEST_TOK", Token: "inline"},
+			wantErr: ErrEmptyTokenEnv,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.setEnv {
+				t.Setenv("GATEWAY_TEST_TOK", tt.envVal)
+			}
+
+			got, err := resolveToken(tt.cfg)
+			if tt.wantErr != nil {
+				require.Error(t, err)
+				assert.ErrorIs(t, err, tt.wantErr)
+
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestHTTPSyncerCloseBoundedWhenEndpointHangs(t *testing.T) {
+	// Shorten the shutdown grace period for the test.
+	orig := shutdownDrainTimeout
+	shutdownDrainTimeout = 200 * time.Millisecond
+
+	block := make(chan struct{})
+	got := make(chan struct{}, 1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		select {
+		case got <- struct{}{}:
+		default:
+		}
+
+		<-block // hang until the test releases it
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	// A client with no request timeout: without the bounded Close, a hung
+	// endpoint would block shutdown indefinitely.
+	client := retryablehttp.NewClient()
+	client.Logger = nil
+	client.RetryMax = 0
+
+	cfg := config.SinkConfig{Type: config.SinkTypeHTTP, URL: srv.URL}
+
+	s, err := newHTTPSyncerWithClient(cfg, client)
+	require.NoError(t, err)
+
+	// Teardown: release the handler, wait for the (leaked) worker to fully
+	// exit before restoring the shared timeout var, then stop the server.
+	defer func() {
+		close(block)
+		<-s.done
+
+		shutdownDrainTimeout = orig
+
+		srv.Close()
+	}()
+
+	_, err = s.Write([]byte("hang\n"))
+	require.NoError(t, err)
+
+	<-got // worker is now blocked inside post()
+
+	done := make(chan error, 1)
+	start := time.Now()
+
+	go func() { done <- s.Close() }()
+
+	select {
+	case cerr := <-done:
+		require.NoError(t, cerr)
+		assert.Less(t, time.Since(start), 2*time.Second,
+			"Close must return within the bounded drain deadline, not block on the hung endpoint")
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close blocked past the bounded shutdown deadline")
+	}
 }
 
 func TestHTTPSyncerDropsOnBufferOverflow(t *testing.T) {

@@ -5,6 +5,8 @@ package logsink
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -18,12 +20,29 @@ import (
 	"gateway/internal/config"
 )
 
+// ErrEmptyTokenEnv is returned when a sink is configured with tokenEnv but the
+// referenced environment variable is empty at startup (fail loud).
+var ErrEmptyTokenEnv = errors.New("log sink token env var is empty")
+
 const (
 	httpRetryMax      = 4
 	httpBatchSize     = 256
 	httpFlushInterval = time.Second
 	httpContentType   = "application/x-ndjson"
+
+	// httpRequestTimeout bounds a single POST attempt (including its body
+	// transfer) so a hung endpoint can never wedge the worker indefinitely.
+	httpRequestTimeout = 10 * time.Second
+	// httpRetryWaitMax caps exponential backoff between retries.
+	httpRetryWaitMax = 5 * time.Second
 )
+
+// shutdownDrainTimeout bounds the flush-on-shutdown drain: Close returns after
+// at most this long even if the endpoint is unresponsive, so a hung sink cannot
+// hold up process shutdown. Buffered records still in flight past the deadline
+// are dropped (best-effort loss, logged). It is a var only so tests can shorten
+// it; production always uses the default.
+var shutdownDrainTimeout = 5 * time.Second
 
 // httpSyncer buffers log records in memory and ships them to an HTTP endpoint in
 // newline-delimited batches, retrying with exponential backoff. The buffer is
@@ -45,6 +64,8 @@ func newHTTPSyncer(cfg config.SinkConfig) (*httpSyncer, error) {
 	client := retryablehttp.NewClient()
 	client.Logger = nil
 	client.RetryMax = httpRetryMax
+	client.RetryWaitMax = httpRetryWaitMax
+	client.HTTPClient.Timeout = httpRequestTimeout
 
 	return newHTTPSyncerWithClient(cfg, client)
 }
@@ -71,11 +92,21 @@ func newHTTPSyncerWithClient(cfg config.SinkConfig, client *retryablehttp.Client
 	return s, nil
 }
 
-// resolveToken reads the bearer token from TokenFile (preferred) or the inline
-// Token. Returns empty when auth is not bearer.
+// resolveToken reads the bearer token, in precedence order: TokenEnv (an env
+// var name, preferred), then TokenFile, then the inline Token (dev/test only).
+// Returns empty when auth is not bearer. The token itself is never logged.
 func resolveToken(cfg config.SinkConfig) (string, error) {
 	if cfg.Auth != config.SinkAuthBearer {
 		return "", nil
+	}
+
+	if cfg.TokenEnv != "" {
+		token := os.Getenv(cfg.TokenEnv)
+		if token == "" {
+			return "", fmt.Errorf("%w: %s", ErrEmptyTokenEnv, cfg.TokenEnv)
+		}
+
+		return token, nil
 	}
 
 	if cfg.TokenFile != "" {
@@ -108,9 +139,19 @@ func (s *httpSyncer) Sync() error {
 	return nil
 }
 
+// Close signals the worker to drain and stop, then waits for it — but only up
+// to shutdownDrainTimeout. If the endpoint is unresponsive the worker may still
+// be blocked in an in-flight POST; rather than wedge process shutdown, Close
+// returns after the grace period and lets the (soon-to-exit) process reap the
+// goroutine. Records not delivered by then are lost (best-effort, logged).
 func (s *httpSyncer) Close() error {
 	close(s.stop)
-	<-s.done
+
+	select {
+	case <-s.done:
+	case <-time.After(shutdownDrainTimeout):
+		s.report("shutdown drain timed out; buffered records may be lost")
+	}
 
 	if dropped := s.dropped.Load(); dropped > 0 {
 		s.report(fmt.Sprintf("dropped %d records on buffer overflow", dropped))
@@ -129,9 +170,9 @@ func (s *httpSyncer) run() {
 
 	batch := make([][]byte, 0, httpBatchSize)
 
-	flush := func() {
+	flush := func(ctx context.Context) {
 		if len(batch) > 0 {
-			s.post(batch)
+			s.post(ctx, batch)
 			batch = batch[:0]
 		}
 	}
@@ -139,38 +180,50 @@ func (s *httpSyncer) run() {
 	for {
 		select {
 		case <-s.stop:
-			s.drain(&batch, flush)
+			ctx, cancel := context.WithTimeout(context.Background(), shutdownDrainTimeout)
+			s.drain(ctx, &batch, flush)
+			cancel()
 
 			return
 		case line := <-s.lines:
 			batch = append(batch, line)
 			if len(batch) >= httpBatchSize {
-				flush()
+				flush(context.Background())
 			}
 		case <-ticker.C:
-			flush()
+			flush(context.Background())
 		}
 	}
 }
 
-// drain flushes every buffered record on shutdown.
-func (s *httpSyncer) drain(batch *[][]byte, flush func()) {
+// drain flushes buffered records on shutdown under ctx's deadline. When the
+// deadline is exceeded it stops, counting any still-buffered records as dropped
+// so shutdown cannot block on an unresponsive endpoint.
+func (s *httpSyncer) drain(ctx context.Context, batch *[][]byte, flush func(context.Context)) {
 	for {
+		if ctx.Err() != nil {
+			if remaining := int64(len(*batch) + len(s.lines)); remaining > 0 {
+				s.dropped.Add(remaining)
+			}
+
+			return
+		}
+
 		select {
 		case line := <-s.lines:
 			*batch = append(*batch, line)
 			if len(*batch) >= httpBatchSize {
-				flush()
+				flush(ctx)
 			}
 		default:
-			flush()
+			flush(ctx)
 
 			return
 		}
 	}
 }
 
-func (s *httpSyncer) post(batch [][]byte) {
+func (s *httpSyncer) post(ctx context.Context, batch [][]byte) {
 	body := bytes.Join(batch, []byte("\n"))
 
 	req, err := retryablehttp.NewRequest(http.MethodPost, s.url, bytes.NewReader(body))
@@ -179,6 +232,8 @@ func (s *httpSyncer) post(batch [][]byte) {
 
 		return
 	}
+
+	req = req.WithContext(ctx)
 
 	req.Header.Set("Content-Type", httpContentType)
 

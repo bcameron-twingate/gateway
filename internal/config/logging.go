@@ -6,7 +6,9 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
+	"os"
 )
 
 var (
@@ -17,6 +19,8 @@ var (
 	ErrInvalidSyslogFraming = errors.New("invalid syslog framing")
 	ErrInvalidSinkAuth      = errors.New("invalid sink auth")
 	ErrInvalidSinkURL       = errors.New("invalid sink url")
+	ErrInsecureSinkURL      = errors.New("insecure log sink url")
+	ErrEmptyTokenEnv        = errors.New("log sink token env var is empty")
 )
 
 // Log format identifiers.
@@ -80,8 +84,9 @@ type SinkConfig struct {
 	// http: buffered, retrying POST.
 	URL       string            `yaml:"url,omitempty"`
 	Auth      string            `yaml:"auth,omitempty"`      // bearer or empty
-	Token     string            `yaml:"token,omitempty"`     // inline bearer token (dev/test); prefer tokenFile
+	Token     string            `yaml:"token,omitempty"`     // inline bearer token; DEV/TEST ONLY, prefer tokenEnv/tokenFile
 	TokenFile string            `yaml:"tokenFile,omitempty"` // path to a file holding the bearer token
+	TokenEnv  string            `yaml:"tokenEnv,omitempty"`  // name of an env var holding the bearer token (preferred)
 	Buffer    *HTTPBufferConfig `yaml:"buffer,omitempty"`
 }
 
@@ -215,15 +220,38 @@ func (s *SinkConfig) validateHTTP() error {
 		return fmt.Errorf("%w: %q", ErrInvalidSinkURL, s.URL)
 	}
 
+	// Cleartext http is only permitted to a loopback host; anything else would
+	// ship logs (potentially secrets-adjacent) over the wire unencrypted.
+	if u.Scheme == "http" && !isLoopbackHost(u.Hostname()) {
+		return fmt.Errorf("%w: cleartext http requires a loopback host: %q", ErrInsecureSinkURL, s.URL)
+	}
+
 	switch s.Auth {
 	case "":
 	case SinkAuthBearer:
-		if s.Token == "" && s.TokenFile == "" {
-			return fmt.Errorf("%w: token or tokenFile required for bearer auth", ErrRequired)
+		if s.Token == "" && s.TokenFile == "" && s.TokenEnv == "" {
+			return fmt.Errorf("%w: token, tokenFile, or tokenEnv required for bearer auth", ErrRequired)
+		}
+
+		// A referenced env var must be populated at startup (fail loud).
+		if s.TokenEnv != "" && os.Getenv(s.TokenEnv) == "" {
+			return fmt.Errorf("%w: %q", ErrEmptyTokenEnv, s.TokenEnv)
 		}
 	default:
 		return fmt.Errorf("%w: %q", ErrInvalidSinkAuth, s.Auth)
 	}
 
 	return nil
+}
+
+// isLoopbackHost reports whether host is the literal "localhost" or a loopback
+// IP literal. Mirrors the recording sink's loopback check.
+func isLoopbackHost(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+
+	ip := net.ParseIP(host)
+
+	return ip != nil && ip.IsLoopback()
 }
