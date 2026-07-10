@@ -60,7 +60,7 @@ type mockSessionRecorderFactory struct {
 	mock.Mock
 }
 
-func (m *mockSessionRecorderFactory) NewRecorder(logger *zap.Logger) sessionrecorder.Recorder {
+func (m *mockSessionRecorderFactory) NewRecorder(logger *zap.Logger, _ ...sessionrecorder.RecorderOption) sessionrecorder.Recorder {
 	args := m.Called(logger)
 
 	return args.Get(0).(sessionrecorder.Recorder)

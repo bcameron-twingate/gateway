@@ -11,6 +11,7 @@ import (
 	"go.uber.org/zap"
 	"golang.org/x/crypto/ssh"
 
+	"gateway/internal/recording"
 	"gateway/internal/sessionrecorder"
 )
 
@@ -18,14 +19,14 @@ var sessionStartTimeout = 10 * time.Second
 
 // SessionRecorderFactory creates session recorders.
 type SessionRecorderFactory interface {
-	NewRecorder(logger *zap.Logger) sessionrecorder.Recorder
+	NewRecorder(logger *zap.Logger, opts ...sessionrecorder.RecorderOption) sessionrecorder.Recorder
 }
 
 // DefaultSessionRecorderFactory implements SessionRecorderFactory.
 type DefaultSessionRecorderFactory struct{}
 
-func (f *DefaultSessionRecorderFactory) NewRecorder(logger *zap.Logger) sessionrecorder.Recorder {
-	return sessionrecorder.NewRecorder(logger)
+func (f *DefaultSessionRecorderFactory) NewRecorder(logger *zap.Logger, opts ...sessionrecorder.RecorderOption) sessionrecorder.Recorder {
+	return sessionrecorder.NewRecorder(logger, opts...)
 }
 
 // TerminalOutputRecorder is used for tapping into the raw output of a channel.
@@ -80,6 +81,24 @@ func NewSSHChannelPair(logger *zap.Logger, sshChannelCtx *sshChannelContext, ssh
 		targetChannelRequests: targetRequests,
 		recorderFactory:       &DefaultSessionRecorderFactory{},
 	}
+}
+
+// recorderOptions builds the session-recorder options for this channel. When
+// the opt-in recording envelope is enabled it supplies the per-session identity
+// (connection id, shell user) so the envelope is self-describing; otherwise it
+// returns no options and the recorder uses the legacy emission path.
+func (c *SSHChannelPair) recorderOptions() []sessionrecorder.RecorderOption {
+	cfg := c.sshChannelCtx.recording
+	if cfg == nil || !cfg.Envelope {
+		return nil
+	}
+
+	meta := recording.SessionMeta{
+		ConnID:    c.sshChannelCtx.id,
+		ShellUser: c.sshUsername,
+	}
+
+	return []sessionrecorder.RecorderOption{sessionrecorder.WithEnvelope(meta, cfg.MaxChunkBytes)}
 }
 
 func (c *SSHChannelPair) serve() {
@@ -170,7 +189,7 @@ func (c *SSHChannelPair) serve() {
 	if command == requestTypeShell {
 		recMu.Lock()
 
-		rec = c.recorderFactory.NewRecorder(logger)
+		rec = c.recorderFactory.NewRecorder(logger, c.recorderOptions()...)
 
 		recMu.Unlock()
 

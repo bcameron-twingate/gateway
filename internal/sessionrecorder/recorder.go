@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"sync"
 	"time"
 
@@ -73,6 +72,12 @@ type config struct {
 type asciicastRecorder struct {
 	config config
 
+	// emitter renders each flush. It defaults to the legacy single-log-line
+	// format and is swapped for the versioned envelope via WithEnvelope.
+	emitter flushEmitter
+	// envelope, when set by WithEnvelope, selects the envelope emission path.
+	envelope *envelopeSettings
+
 	start         time.Time
 	header        string
 	recordedLines []string
@@ -105,6 +110,8 @@ func NewRecorder(logger *zap.Logger, opts ...RecorderOption) Recorder {
 	for _, opt := range opts {
 		opt(r)
 	}
+
+	r.emitter = newEmitter(r.config.logger, r.envelope, r.start)
 
 	if r.config.flushInterval > 0 {
 		r.flushTicker = time.NewTicker(r.config.flushInterval)
@@ -264,18 +271,8 @@ func (r *asciicastRecorder) flush(isFinal bool) {
 		return
 	}
 
-	var message string
-	if isFinal {
-		message = "session finished"
-	} else {
-		message = "session recording"
-	}
-
 	r.flushCount++
-	r.config.logger.Info(message,
-		zap.String("asciicast", strings.Join(append([]string{r.header}, r.recordedLines...), "\n")),
-		zap.Int("asciicast_sequence_num", r.flushCount),
-	)
+	r.emitter.emit(r.header, r.recordedLines, isFinal, r.flushCount)
 
 	r.recordedLines = r.recordedLines[:0]
 }

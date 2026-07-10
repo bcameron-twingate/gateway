@@ -23,14 +23,16 @@ import (
 	"gateway/internal/httpproxy"
 	"gateway/internal/kuberneteshandler/wshijacker"
 	"gateway/internal/metrics"
+	"gateway/internal/recording"
 	"gateway/internal/sessionrecorder"
 )
 
 var errUpstreamTLSConfigFailed = errors.New("failed to create upstream TLS config")
 
 type Handler struct {
-	proxy    http.Handler
-	auditLog *config.AuditLogConfig
+	proxy     http.Handler
+	auditLog  *config.AuditLogConfig
+	recording *config.RecordingConfig
 }
 
 func NewHandler(cfg Config) (*Handler, error) {
@@ -48,8 +50,9 @@ func NewHandler(cfg Config) (*Handler, error) {
 	}
 
 	handler := &Handler{
-		proxy:    proxy,
-		auditLog: cfg.auditLog,
+		proxy:     proxy,
+		auditLog:  cfg.auditLog,
+		recording: cfg.recording,
 	}
 
 	return handler, nil
@@ -64,17 +67,44 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case wsstream.IsWebSocketRequest(r) && !shouldSkipWebSocketRequest(r):
 		// Audit Websocket streaming session
 		recorderFactory := func() sessionrecorder.Recorder {
-			return sessionrecorder.NewRecorder(
-				auditLogger,
+			opts := []sessionrecorder.RecorderOption{
 				sessionrecorder.WithFlushSizeThreshold(h.auditLog.FlushSizeThreshold),
 				sessionrecorder.WithFlushInterval(h.auditLog.FlushInterval),
-			)
+			}
+
+			if h.recording != nil && h.recording.Envelope {
+				opts = append(opts, sessionrecorder.WithEnvelope(k8sSessionMeta(conn), h.recording.MaxChunkBytes))
+			}
+
+			return sessionrecorder.NewRecorder(auditLogger, opts...)
 		}
 		wsHijacker := wshijacker.NewHijacker(r, w, conn.Claims.User.Username, recorderFactory, wshijacker.NewConn)
 		h.proxy.ServeHTTP(wsHijacker, r)
 	default:
 		h.proxy.ServeHTTP(w, r)
 	}
+}
+
+// k8sSessionMeta builds the self-describing recording metadata from the GAT
+// claims carried on the connection. Every field is optional, so a connection
+// without claims still yields usable (conn-id-only) metadata.
+func k8sSessionMeta(conn *connect.ProxyConn) recording.SessionMeta {
+	meta := recording.SessionMeta{ConnID: conn.GetID()}
+
+	claims := conn.GATClaims()
+	if claims == nil {
+		return meta
+	}
+
+	meta.SSOUser = claims.User.Username
+	meta.Groups = claims.User.Groups
+	meta.Resource = &recording.Resource{
+		ID:      claims.Resource.ID,
+		Address: claims.Resource.Address,
+	}
+	meta.Authz = &recording.Authz{DeviceID: claims.Device.ID}
+
+	return meta
 }
 
 func rewrite(r *httputil.ProxyRequest, conn *connect.ProxyConn) {

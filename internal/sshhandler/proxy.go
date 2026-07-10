@@ -199,6 +199,7 @@ func (p *SSHProxy) serveConn(ctx context.Context, conn connect.Conn) error {
 		id:            hex.EncodeToString(downstreamSSHConn.SessionID()),
 		username:      upstream.username,
 		clientVersion: string(downstreamSSHConn.ClientVersion()),
+		recording:     p.config.recording,
 	}
 
 	upstreamConfig, err := p.config.GetUpstreamConfig(ctx, upstream)

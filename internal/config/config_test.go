@@ -368,6 +368,22 @@ func TestConfig_Validate(t *testing.T) {
 			wantErr:     true,
 			errContains: "at least one protocol",
 		},
+		{
+			name: "invalid recording config",
+			config: &Config{
+				Twingate:    TwingateConfig{Network: "test"},
+				Port:        8443,
+				MetricsPort: 9090,
+				TLS: TLSConfig{
+					CertificateFile: "tls.crt",
+					PrivateKeyFile:  "tls.key",
+				},
+				Kubernetes: &KubernetesConfig{},
+				Recording:  &RecordingConfig{Envelope: true, MaxChunkBytes: 10},
+			},
+			wantErr:     true,
+			errContains: "recording config",
+		},
 	}
 
 	for _, tt := range tests {
@@ -414,6 +430,71 @@ func TestTLSConfig_Validate(t *testing.T) {
 			err := tt.tls.Validate()
 			if tt.wantErr {
 				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.errContains)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestRecordingConfig_Validate(t *testing.T) {
+	tests := []struct {
+		name        string
+		recording   RecordingConfig
+		wantErr     bool
+		errContains string
+	}{
+		{
+			name:      "disabled with defaults",
+			recording: RecordingConfig{},
+			wantErr:   false,
+		},
+		{
+			name:      "envelope enabled, default chunk size",
+			recording: RecordingConfig{Envelope: true},
+			wantErr:   false,
+		},
+		{
+			name:      "explicit chunk size within range",
+			recording: RecordingConfig{Envelope: true, MaxChunkBytes: 16 * 1024},
+			wantErr:   false,
+		},
+		{
+			name:      "minimum chunk size",
+			recording: RecordingConfig{Envelope: true, MaxChunkBytes: 512},
+			wantErr:   false,
+		},
+		{
+			name:      "maximum chunk size",
+			recording: RecordingConfig{Envelope: true, MaxChunkBytes: 32 * 1024},
+			wantErr:   false,
+		},
+		{
+			name:        "chunk size below floor",
+			recording:   RecordingConfig{Envelope: true, MaxChunkBytes: 100},
+			wantErr:     true,
+			errContains: "maxChunkBytes must be between",
+		},
+		{
+			name:        "chunk size above ceiling",
+			recording:   RecordingConfig{Envelope: true, MaxChunkBytes: 64 * 1024},
+			wantErr:     true,
+			errContains: "maxChunkBytes must be between",
+		},
+		{
+			name:        "negative chunk size",
+			recording:   RecordingConfig{MaxChunkBytes: -1},
+			wantErr:     true,
+			errContains: "maxChunkBytes must be between",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := tt.recording.Validate()
+			if tt.wantErr {
+				require.ErrorIs(t, err, ErrInvalidChunkSize)
 				assert.Contains(t, err.Error(), tt.errContains)
 			} else {
 				require.NoError(t, err)

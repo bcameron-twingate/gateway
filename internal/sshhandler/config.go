@@ -61,12 +61,13 @@ type Config struct {
 	userCertTTL      time.Duration
 	gatewayUsername  string
 
-	auditLog *config.AuditLogConfig
-	logger   *zap.Logger
+	auditLog  *config.AuditLogConfig
+	recording *config.RecordingConfig
+	logger    *zap.Logger
 }
 
 // NewConfig creates an SSH handler config from the config package types.
-func NewConfig(auditLogConfig *config.AuditLogConfig, sshCfg *config.SSHConfig, logger *zap.Logger) (*Config, error) {
+func NewConfig(auditLogConfig *config.AuditLogConfig, recordingConfig *config.RecordingConfig, sshCfg *config.SSHConfig, logger *zap.Logger) (*Config, error) {
 	caConfig, err := newCAFromConfig(&sshCfg.CA, logger)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create ca: %w", err)
@@ -105,8 +106,9 @@ func NewConfig(auditLogConfig *config.AuditLogConfig, sshCfg *config.SSHConfig, 
 		userCertTTL:      userCertTTL,
 		gatewayUsername:  sshCfg.Gateway.Username,
 
-		auditLog: auditLogConfig,
-		logger:   logger,
+		auditLog:  auditLogConfig,
+		recording: recordingConfig,
+		logger:    logger,
 	}, nil
 }
 

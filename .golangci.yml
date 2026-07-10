@@ -36,6 +36,12 @@ linters:
         linters:
           - err113
           - goconst
+      # The recording envelope's JSON keys are snake_case by specification
+      # (TECHNICAL_PLAN.md §6.2, consumed by Gatorcast) — an external wire
+      # contract, not house naming style.
+      - path: 'internal/recording/envelope\.go'
+        linters:
+          - tagliatelle
   settings:
     ireturn:
       allow:
@@ -46,6 +52,8 @@ linters:
         - stdlib
         # custom values
         - Recorder
+        - Record       # recording envelope record (session_start/chunk/session_end)
+        - flushEmitter # session recorder emission strategy
         # golang.org/x/crypto/ssh
         - Signer
         - PublicKey

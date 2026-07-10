@@ -13,6 +13,7 @@ import (
 
 type Config struct {
 	auditLog            *config.AuditLogConfig
+	recording           *config.RecordingConfig
 	roundTripperMetrics *metrics.RoundTripperMetrics
 
 	bearerToken     string
@@ -21,9 +22,10 @@ type Config struct {
 	logger          *zap.Logger
 }
 
-func NewConfig(auditLogConfig *config.AuditLogConfig, k8sConfig *config.KubernetesConfig, roundTripperMetrics *metrics.RoundTripperMetrics, logger *zap.Logger) (*Config, error) {
+func NewConfig(auditLogConfig *config.AuditLogConfig, recordingConfig *config.RecordingConfig, k8sConfig *config.KubernetesConfig, roundTripperMetrics *metrics.RoundTripperMetrics, logger *zap.Logger) (*Config, error) {
 	cfg := &Config{
 		auditLog:            auditLogConfig,
+		recording:           recordingConfig,
 		roundTripperMetrics: roundTripperMetrics,
 		logger:              logger,
 	}

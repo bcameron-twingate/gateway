@@ -23,6 +23,16 @@ var (
 	ErrDuplicateUpstream = errors.New("duplicate upstream name")
 	ErrInvalidSSHKeyType = errors.New("invalid SSH key type")
 	ErrNegativeTTL       = errors.New("TTL must be non-negative")
+	ErrInvalidChunkSize  = errors.New("invalid recording chunk size")
+)
+
+const (
+	// minRecordingChunkBytes is a floor that still comfortably holds a single
+	// asciicast event; smaller caps would fragment every line into its own chunk.
+	minRecordingChunkBytes = 512
+	// maxRecordingChunkBytes keeps the emitted log line safely under journald's
+	// 48 KB LineMax once the envelope wrapper is added around the payload.
+	maxRecordingChunkBytes = 32 * 1024
 )
 
 const (
@@ -42,6 +52,21 @@ type Config struct {
 	Kubernetes  *KubernetesConfig `yaml:"kubernetes,omitempty"`
 	SSH         *SSHConfig        `yaml:"ssh,omitempty"`
 	WebApp      *WebAppConfig     `yaml:"webApp,omitempty"`
+	Recording   *RecordingConfig  `yaml:"recording,omitempty"`
+}
+
+// RecordingConfig is the opt-in session-recording envelope configuration. A nil
+// section reproduces stock upstream behavior byte-for-byte: recordings are
+// emitted via the legacy single-log-line path. When Envelope is true the
+// recorder emits the versioned envelope (session_start / recording_chunk /
+// session_end) with bounded chunks instead.
+type RecordingConfig struct {
+	// Envelope enables the versioned recording envelope. Default false (legacy).
+	Envelope bool `yaml:"envelope"`
+	// MaxChunkBytes bounds a recording chunk's event payload. Zero selects the
+	// default (16 KB), which sits well under journald's 48 KB LineMax so every
+	// chunk survives as a single valid log line.
+	MaxChunkBytes int `yaml:"maxChunkBytes,omitempty"`
 }
 
 type WebAppConfig struct {
@@ -286,6 +311,12 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	if c.Recording != nil {
+		if err := c.Recording.Validate(); err != nil {
+			return fmt.Errorf("recording config: %w", err)
+		}
+	}
+
 	// Check that at least one protocol is configured
 	if c.Kubernetes == nil && c.SSH == nil && c.WebApp == nil {
 		return fmt.Errorf("%w: at least one protocol (Kubernetes, SSH, or WebApp) must be configured", ErrRequired)
@@ -301,6 +332,19 @@ func (t *TLSConfig) Validate() error {
 
 	if t.PrivateKeyFile == "" {
 		return fmt.Errorf("%w: privateKeyFile", ErrRequired)
+	}
+
+	return nil
+}
+
+func (r *RecordingConfig) Validate() error {
+	// Zero means "use the default"; only a non-zero override is range-checked.
+	if r.MaxChunkBytes == 0 {
+		return nil
+	}
+
+	if r.MaxChunkBytes < minRecordingChunkBytes || r.MaxChunkBytes > maxRecordingChunkBytes {
+		return fmt.Errorf("%w: maxChunkBytes must be between %d and %d", ErrInvalidChunkSize, minRecordingChunkBytes, maxRecordingChunkBytes)
 	}
 
 	return nil

@@ -7,6 +7,8 @@ import (
 	"maps"
 
 	"github.com/google/uuid"
+
+	"gateway/internal/config"
 )
 
 // sshContext carries connection-level SSH metadata for audit logging.
@@ -15,6 +17,11 @@ type sshContext struct {
 	username      string
 	clientVersion string
 	serverVersion string
+
+	// recording is the opt-in recording envelope config for this connection.
+	// Nil selects the legacy emission path. It flows to the session recorder so
+	// per-session identity (conn id, shell user) can populate the envelope.
+	recording *config.RecordingConfig
 }
 
 func (s *sshContext) baseFields() map[string]any {
