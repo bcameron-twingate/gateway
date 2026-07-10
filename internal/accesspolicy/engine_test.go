@@ -151,6 +151,43 @@ func TestEngine_Resolve_InteractiveNilWhenPolicyOmitsBlock(t *testing.T) {
 	assert.Nil(t, decision.Interactive(), "a policy without an interactive block leaves T2/T3 off")
 }
 
+func TestEngine_Resolve_ProvisioningConfig(t *testing.T) {
+	provisioning := &ProvisioningConfig{Mode: ProvisioningModeDrop, Groups: []string{"sudo"}}
+
+	policy := personaPolicy()
+	policy.Provisioning = provisioning
+
+	engine := NewEngine(&AccessConfig{Policies: []Policy{policy}})
+
+	t.Run("matched carries the policy provisioning config", func(t *testing.T) {
+		decision := engine.Resolve(Request{SSOUser: "ben@corp", Resource: "10.0.0.5", RequestedUser: "ben-admin"})
+		assert.Same(t, provisioning, decision.Provisioning())
+	})
+
+	t.Run("fallback carries the policy provisioning config", func(t *testing.T) {
+		decision := engine.Resolve(Request{SSOUser: "ben@corp", Resource: "10.0.0.5", RequestedUser: "unknown"})
+		assert.Same(t, provisioning, decision.Provisioning())
+	})
+
+	t.Run("no match carries no provisioning config", func(t *testing.T) {
+		decision := engine.Resolve(Request{SSOUser: "eve@corp", Resource: "10.0.0.5", RequestedUser: "ubuntu"})
+		assert.Nil(t, decision.Provisioning())
+	})
+
+	t.Run("strict rejection carries no provisioning config", func(t *testing.T) {
+		strict := NewEngine(&AccessConfig{StrictUserMatch: true, Policies: []Policy{policy}})
+		decision := strict.Resolve(Request{SSOUser: "ben@corp", Resource: "10.0.0.5", RequestedUser: "unknown"})
+		assert.Equal(t, OutcomeRejected, decision.Outcome)
+		assert.Nil(t, decision.Provisioning())
+	})
+}
+
+func TestEngine_Resolve_ProvisioningNilWhenPolicyOmitsBlock(t *testing.T) {
+	engine := NewEngine(&AccessConfig{Policies: []Policy{personaPolicy()}})
+	decision := engine.Resolve(Request{SSOUser: "ben@corp", Resource: "10.0.0.5", RequestedUser: "ben-admin"})
+	assert.Nil(t, decision.Provisioning(), "a policy without a provisioning block uses existing accounts")
+}
+
 func TestDecision_MatchedAndRejected(t *testing.T) {
 	assert.True(t, Decision{Outcome: OutcomeMatched}.Matched())
 	assert.True(t, Decision{Outcome: OutcomeFallback}.Matched())

@@ -11,7 +11,9 @@ package accesspolicy
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
+	"time"
 )
 
 // Provisioning modes and interactive enforcement tiers used in the config
@@ -25,19 +27,41 @@ const (
 	EnforcementDetectAndKill = "detect-and-kill"
 )
 
+// Built-in defaults for gateway-wide JIT provisioning (Session 6). They make the
+// feature zero-config beyond the per-policy mode/groups: DefaultAdminUser matches
+// the sudoers principal documented in TECHNICAL_PLAN §5.4, and DefaultMarkerGroup
+// is the group that flags drop-mode users for the reconciliation sweep.
+const (
+	DefaultProvisioningAdminUser    = "gateway-admin"
+	DefaultProvisioningMarkerGroup  = "twingate-managed"
+	DefaultProvisioningShell        = "/bin/bash"
+	DefaultProvisioningUIDMin       = 900000
+	DefaultProvisioningUIDMax       = 999999
+	DefaultProvisioningSweepMinutes = 15
+)
+
+// osNamePattern is the safe character set for OS user and group names fed to the
+// provisioner's target commands. It bounds the values so nothing derived from
+// identity or config can inject shell metacharacters into a useradd/usermod line.
+var osNamePattern = regexp.MustCompile(`^[a-z_][a-z0-9_-]*$`)
+
 // Validation errors returned by the access-policy config Validate methods.
 var (
-	ErrNoPolicies          = errors.New("access config must define at least one policy")
-	ErrPolicyName          = errors.New("policy name is required")
-	ErrNoOsUsers           = errors.New("policy must define at least one osUser")
-	ErrOsUserName          = errors.New("osUser name is required")
-	ErrDuplicateOsUser     = errors.New("duplicate osUser name in policy")
-	ErrDefaultOsUser       = errors.New("defaultOsUser must reference a defined osUser")
-	ErrInvalidResource     = errors.New("invalid resource match pattern")
-	ErrEmptyCommandPattern = errors.New("command pattern must not be empty")
-	ErrProvisioningMode    = errors.New("provisioning mode must be 'keep' or 'drop'")
-	ErrEnforcement         = errors.New("interactive enforcement must be 'audit' or 'detect-and-kill'")
-	ErrT3NeedsExperimental = errors.New("interactive enforcement 'detect-and-kill' requires experimental: true")
+	ErrNoPolicies           = errors.New("access config must define at least one policy")
+	ErrPolicyName           = errors.New("policy name is required")
+	ErrNoOsUsers            = errors.New("policy must define at least one osUser")
+	ErrOsUserName           = errors.New("osUser name is required")
+	ErrDuplicateOsUser      = errors.New("duplicate osUser name in policy")
+	ErrDefaultOsUser        = errors.New("defaultOsUser must reference a defined osUser")
+	ErrInvalidResource      = errors.New("invalid resource match pattern")
+	ErrEmptyCommandPattern  = errors.New("command pattern must not be empty")
+	ErrProvisioningMode     = errors.New("provisioning mode must be 'keep' or 'drop'")
+	ErrEnforcement          = errors.New("interactive enforcement must be 'audit' or 'detect-and-kill'")
+	ErrT3NeedsExperimental  = errors.New("interactive enforcement 'detect-and-kill' requires experimental: true")
+	ErrProvisioningGroup    = errors.New("provisioning group name is invalid")
+	ErrProvisioningAdmin    = errors.New("provisioning adminUser name is invalid")
+	ErrProvisioningMarker   = errors.New("provisioning markerGroup name is invalid")
+	ErrProvisioningUIDRange = errors.New("provisioning uidMin must be positive and less than uidMax")
 )
 
 // AccessConfig is the optional ssh.access section. A nil pointer means the
@@ -49,6 +73,35 @@ type AccessConfig struct {
 	StrictUserMatch bool `yaml:"strictUserMatch"`
 	// Policies are evaluated first-match-wins in file order.
 	Policies []Policy `yaml:"policies"`
+	// Provisioning holds gateway-wide JIT host-user provisioning settings shared
+	// across every policy that opts in (via the per-policy provisioning block). A
+	// nil pointer leaves the built-in defaults in effect; provisioning is still
+	// only performed for policies that define their own provisioning block.
+	Provisioning *ProvisioningDefaults `yaml:"provisioning,omitempty"`
+}
+
+// ProvisioningDefaults holds the gateway-wide operational settings for JIT
+// host-user provisioning: the admin principal the gateway dials as, the marker
+// group that flags drop-mode users for the reconciliation sweep, the reserved
+// UID range for deterministic drop-mode UIDs, and the sweep cadence. Every field
+// defaults (see ResolveProvisioningDefaults) so operators normally set only the
+// per-policy mode and groups.
+type ProvisioningDefaults struct {
+	// AdminUser is the sudoers-locked principal the gateway dials as to run
+	// useradd/usermod/userdel on the target (TECHNICAL_PLAN §5.4).
+	AdminUser string `yaml:"adminUser,omitempty"`
+	// MarkerGroup flags drop-mode provisioned users so the reconciliation sweep
+	// can identify and remove orphans without touching unmanaged accounts.
+	MarkerGroup string `yaml:"markerGroup,omitempty"`
+	// Shell is the login shell assigned to provisioned users.
+	Shell string `yaml:"shell,omitempty"`
+	// UIDMin and UIDMax bound the reserved range that drop-mode deterministic UIDs
+	// are hashed into, avoiding the UID-reuse hazard across gateways.
+	UIDMin int `yaml:"uidMin,omitempty"`
+	UIDMax int `yaml:"uidMax,omitempty"`
+	// SweepInterval is how often the reconciliation sweep runs across targets that
+	// have seen drop-mode sessions. Zero disables the periodic sweep.
+	SweepInterval time.Duration `yaml:"sweepInterval,omitempty"`
 }
 
 // Policy maps a set of identities and target resources to OS-user personas and
@@ -148,6 +201,12 @@ func (c *AccessConfig) Validate() error {
 	for i := range c.Policies {
 		if err := c.Policies[i].Validate(); err != nil {
 			return fmt.Errorf("policies[%d] (name: %q): %w", i, c.Policies[i].Name, err)
+		}
+	}
+
+	if c.Provisioning != nil {
+		if err := c.Provisioning.Validate(); err != nil {
+			return fmt.Errorf("provisioning: %w", err)
 		}
 	}
 
@@ -251,10 +310,17 @@ func (m MatchConfig) validate() error {
 func (p *ProvisioningConfig) Validate() error {
 	switch p.Mode {
 	case "", ProvisioningModeKeep, ProvisioningModeDrop:
-		return nil
 	default:
 		return fmt.Errorf("%w: %q", ErrProvisioningMode, p.Mode)
 	}
+
+	for _, group := range p.Groups {
+		if !osNamePattern.MatchString(group) {
+			return fmt.Errorf("%w: %q", ErrProvisioningGroup, group)
+		}
+	}
+
+	return nil
 }
 
 // ModeOrDefault returns the configured provisioning mode, defaulting to keep.
@@ -264,6 +330,78 @@ func (p *ProvisioningConfig) ModeOrDefault() string {
 	}
 
 	return p.Mode
+}
+
+// Validate checks the gateway-wide provisioning defaults. Empty fields are valid
+// (they fall back to the built-in defaults); only explicitly-set values that
+// would produce an unsafe or impossible configuration are rejected.
+func (d *ProvisioningDefaults) Validate() error {
+	if d.AdminUser != "" && !osNamePattern.MatchString(d.AdminUser) {
+		return fmt.Errorf("%w: %q", ErrProvisioningAdmin, d.AdminUser)
+	}
+
+	if d.MarkerGroup != "" && !osNamePattern.MatchString(d.MarkerGroup) {
+		return fmt.Errorf("%w: %q", ErrProvisioningMarker, d.MarkerGroup)
+	}
+
+	// A partial or inverted UID range is a misconfiguration for drop mode; fail
+	// loudly at load rather than deriving UIDs from a nonsensical range.
+	if d.UIDMin != 0 || d.UIDMax != 0 {
+		if d.UIDMin <= 0 || d.UIDMin >= d.UIDMax {
+			return fmt.Errorf("%w: [%d, %d]", ErrProvisioningUIDRange, d.UIDMin, d.UIDMax)
+		}
+	}
+
+	return nil
+}
+
+// ResolveProvisioningDefaults returns the effective provisioning defaults,
+// filling any unset field on the (possibly nil) configured defaults with its
+// built-in value. It is the single source of truth for provisioning operational
+// settings consumed by the provisioner.
+func ResolveProvisioningDefaults(cfg *ProvisioningDefaults) ProvisioningDefaults {
+	resolved := ProvisioningDefaults{
+		AdminUser:     DefaultProvisioningAdminUser,
+		MarkerGroup:   DefaultProvisioningMarkerGroup,
+		Shell:         DefaultProvisioningShell,
+		UIDMin:        DefaultProvisioningUIDMin,
+		UIDMax:        DefaultProvisioningUIDMax,
+		SweepInterval: DefaultProvisioningSweepMinutes * time.Minute,
+	}
+
+	if cfg == nil {
+		return resolved
+	}
+
+	if cfg.AdminUser != "" {
+		resolved.AdminUser = cfg.AdminUser
+	}
+
+	if cfg.MarkerGroup != "" {
+		resolved.MarkerGroup = cfg.MarkerGroup
+	}
+
+	if cfg.Shell != "" {
+		resolved.Shell = cfg.Shell
+	}
+
+	if cfg.UIDMin != 0 {
+		resolved.UIDMin = cfg.UIDMin
+	}
+
+	if cfg.UIDMax != 0 {
+		resolved.UIDMax = cfg.UIDMax
+	}
+
+	// A negative sweep interval is treated as "disabled"; zero means "unset" and
+	// keeps the default cadence.
+	if cfg.SweepInterval < 0 {
+		resolved.SweepInterval = 0
+	} else if cfg.SweepInterval > 0 {
+		resolved.SweepInterval = cfg.SweepInterval
+	}
+
+	return resolved
 }
 
 // Validate checks the interactive-interception block.

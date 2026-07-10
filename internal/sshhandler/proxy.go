@@ -17,6 +17,7 @@ import (
 
 	"gateway/internal/accesspolicy"
 	"gateway/internal/connect"
+	"gateway/internal/provisioner"
 )
 
 // Factory for creating SSH Client and Server Connections (downstream and upstream).
@@ -98,16 +99,43 @@ type SSHProxy struct {
 	sshConnFactory  sshConnFactory
 	netDialer       netDialerFactory
 	connPairFactory connPairFactory
+
+	// provisioner performs JIT host-user provisioning. It is nil unless the
+	// opt-in access-policy section is configured; even then it acts only for
+	// connections whose matched policy defines a provisioning block.
+	provisioner *provisioner.Provisioner
 }
 
 func NewProxy(config Config) *SSHProxy {
-	return &SSHProxy{
+	proxy := &SSHProxy{
 		connsMap:        map[ConnPair]struct{}{},
 		config:          config,
 		sshConnFactory:  &defaultSSHConnFactory{},
 		netDialer:       &defaultNetDialer{},
 		connPairFactory: &defaultConnPairFactory{},
 	}
+
+	// Build the provisioner only when the access-policy engine is present. Its
+	// executor reuses the proxy's dial/handshake factories and the config's
+	// cert-minting path to reach targets as the sudoers-locked admin principal.
+	if config.accessEngine != nil {
+		executor := &sshAdminExecutor{
+			config:    &proxy.config,
+			dialer:    proxy.netDialer,
+			factory:   proxy.sshConnFactory,
+			adminUser: config.provDefaults.AdminUser,
+		}
+		proxy.provisioner = provisioner.New(executor, provisioner.Options{
+			AdminUser:   config.provDefaults.AdminUser,
+			MarkerGroup: config.provDefaults.MarkerGroup,
+			Shell:       config.provDefaults.Shell,
+			UIDMin:      config.provDefaults.UIDMin,
+			UIDMax:      config.provDefaults.UIDMax,
+			Logger:      config.logger,
+		})
+	}
+
+	return proxy
 }
 
 func (p *SSHProxy) Start(ctx context.Context, listener net.Listener) error {
@@ -121,6 +149,13 @@ func (p *SSHProxy) Start(ctx context.Context, listener net.Listener) error {
 	}
 
 	p.downstreamConfig = downstreamConfig
+
+	// Start the drop-mode reconciliation sweep. It is a no-op when provisioning
+	// is not configured or the sweep interval is disabled, and it runs for the
+	// lifetime of the accept loop.
+	if p.provisioner != nil {
+		go p.provisioner.Run(ctx, p.config.provDefaults.SweepInterval)
+	}
 
 	// Start handling incoming SSH connections
 	for {
@@ -167,6 +202,26 @@ func (p *SSHProxy) Shutdown(_ctx context.Context) {
 
 	// Wait for all the goroutines handling the SSH connections to finish
 	p.wg.Wait()
+}
+
+// provisionHostUser performs JIT host-user provisioning for a matched decision.
+// It returns the OS username to connect as and a release function to call at
+// session end. When provisioning is not configured or the matched policy omits
+// the provisioning block, it returns a nil release func and no error, leaving
+// the caller to connect as the resolved persona (stock Sessions 2–3 behavior).
+func (p *SSHProxy) provisionHostUser(ctx context.Context, decision accesspolicy.Decision, ssoUser, target string) (string, func(context.Context), error) {
+	if p.provisioner == nil || decision.Provisioning() == nil {
+		return "", nil, nil
+	}
+
+	prov := decision.Provisioning()
+
+	return p.provisioner.Provision(ctx, provisioner.Grant{
+		SSOUser: ssoUser,
+		Target:  target,
+		Mode:    prov.ModeOrDefault(),
+		Groups:  prov.Groups,
+	})
 }
 
 func (p *SSHProxy) serveConn(ctx context.Context, conn connect.Conn) error {
@@ -244,6 +299,28 @@ func (p *SSHProxy) serveConn(ctx context.Context, conn connect.Conn) error {
 			// T2/T3). Nil when the policy omits the interactive block, so the input
 			// stream is left untapped.
 			sshCtx.interactive = decision.Interactive()
+
+			// Seam A2: JIT host-user provisioning. When the matched policy opts in,
+			// ensure an identity-derived OS user exists on the target and connect as
+			// it, so the session is attributed to the real identity. A nil
+			// provisioner or provisioning block leaves the resolved persona in place.
+			provisionedUser, release, provErr := p.provisionHostUser(ctx, decision, claims.User.Username, upstream.address)
+			if provErr != nil {
+				logger.Error("SSH host-user provisioning failed", zap.Error(provErr))
+
+				closeDownstreamSSH(downstreamSSHConn, downstreamSSHChannelsChan, logger, sshCtx)
+
+				return provErr
+			}
+
+			if release != nil {
+				// Release at session end (or on any later failure). Use a detached
+				// context so drop-mode cleanup still runs during shutdown.
+				defer release(context.WithoutCancel(ctx))
+
+				upstream.username = provisionedUser
+				sshCtx.username = provisionedUser
+			}
 		}
 	}
 

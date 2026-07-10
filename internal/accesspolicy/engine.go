@@ -60,6 +60,12 @@ type Decision struct {
 	// populated for matched and fallback outcomes and consumed by the input tap.
 	// It is nil when the policy omits the interactive block (T2/T3 disabled).
 	interactive *InteractiveConfig
+
+	// provisioning is the matched policy's JIT host-user provisioning config,
+	// populated for matched and fallback outcomes and consumed by the provisioner
+	// seam. It is nil when the policy omits the provisioning block, in which case
+	// the gateway connects as the resolved persona using existing accounts.
+	provisioning *ProvisioningConfig
 }
 
 // CommandRules returns the resolved command-control ruleset for the connection,
@@ -73,6 +79,14 @@ func (d Decision) CommandRules() *CommandRules {
 // (in which case interactive interception stays off).
 func (d Decision) Interactive() *InteractiveConfig {
 	return d.interactive
+}
+
+// Provisioning returns the matched policy's JIT host-user provisioning config,
+// or nil when no policy matched or the matched policy omits the provisioning
+// block (in which case the gateway uses existing accounts and no provisioning
+// occurs).
+func (d Decision) Provisioning() *ProvisioningConfig {
+	return d.provisioning
 }
 
 // Matched reports whether a policy matched and produced a resolved OS user.
@@ -155,6 +169,7 @@ func (e *Engine) Resolve(req Request) Decision {
 
 	decision.PolicyName = policy.Name
 	decision.interactive = policy.Interactive
+	decision.provisioning = policy.Provisioning
 
 	if policy.hasOsUser(req.RequestedUser) {
 		decision.Outcome = OutcomeMatched
@@ -167,6 +182,7 @@ func (e *Engine) Resolve(req Request) Decision {
 	if e.config.StrictUserMatch {
 		decision.Outcome = OutcomeRejected
 		decision.interactive = nil
+		decision.provisioning = nil
 
 		return decision
 	}

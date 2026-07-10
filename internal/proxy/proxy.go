@@ -24,6 +24,7 @@ import (
 	"gateway/internal/httpproxy"
 	"gateway/internal/kuberneteshandler"
 	"gateway/internal/metrics"
+	"gateway/internal/provisioner"
 	"gateway/internal/sessionrecorder"
 	"gateway/internal/sshhandler"
 	"gateway/internal/token"
@@ -108,6 +109,7 @@ func NewProxy(config *gatewayconfig.Config, registry *prometheus.Registry, logge
 		// SSH config exposes exactly the upstream metric set.
 		if config.SSH.Access != nil {
 			accesspolicy.RegisterInteractiveMetrics(metrics.Namespace, registry)
+			provisioner.RegisterProvisioningMetrics(metrics.Namespace, registry)
 		}
 	}
 

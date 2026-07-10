@@ -67,6 +67,11 @@ type Config struct {
 	// gateway behaves exactly as upstream.
 	accessEngine *accesspolicy.Engine
 
+	// provDefaults holds the resolved gateway-wide JIT provisioning settings. It
+	// is only meaningful when accessEngine is non-nil; provisioning still runs
+	// solely for policies that define a provisioning block.
+	provDefaults accesspolicy.ProvisioningDefaults
+
 	auditLog *config.AuditLogConfig
 	logger   *zap.Logger
 }
@@ -105,8 +110,12 @@ func NewConfig(auditLogConfig *config.AuditLogConfig, sshCfg *config.SSHConfig, 
 
 	// Build the access-policy engine only when the opt-in section is present.
 	var accessEngine *accesspolicy.Engine
+
+	var provDefaults accesspolicy.ProvisioningDefaults
+
 	if sshCfg.Access != nil {
 		accessEngine = accesspolicy.NewEngine(sshCfg.Access)
+		provDefaults = accesspolicy.ResolveProvisioningDefaults(sshCfg.Access.Provisioning)
 	}
 
 	return &Config{
@@ -117,6 +126,7 @@ func NewConfig(auditLogConfig *config.AuditLogConfig, sshCfg *config.SSHConfig, 
 		userCertTTL:      userCertTTL,
 		gatewayUsername:  sshCfg.Gateway.Username,
 		accessEngine:     accessEngine,
+		provDefaults:     provDefaults,
 
 		auditLog: auditLogConfig,
 		logger:   logger,
