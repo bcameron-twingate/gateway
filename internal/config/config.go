@@ -24,6 +24,7 @@ var (
 	ErrInvalidSSHKeyType = errors.New("invalid SSH key type")
 	ErrNegativeTTL       = errors.New("TTL must be non-negative")
 	ErrInvalidChunkSize  = errors.New("invalid recording chunk size")
+	ErrInvalidSink       = errors.New("invalid recording sink config")
 )
 
 const (
@@ -67,6 +68,61 @@ type RecordingConfig struct {
 	// default (16 KB), which sits well under journald's 48 KB LineMax so every
 	// chunk survives as a single valid log line.
 	MaxChunkBytes int `yaml:"maxChunkBytes,omitempty"`
+	// Sink, when set, routes envelope records to a durable at-least-once egress
+	// instead of the best-effort stdout log path. Nil (the default) keeps
+	// recordings on the log path. The sink requires Envelope to be true.
+	Sink *RecordingSinkConfig `yaml:"sink,omitempty"`
+}
+
+// RecordingSinkConfig configures the reliable recording egress. Recordings
+// spooled through the sink do not share fate with stdout logging.
+type RecordingSinkConfig struct {
+	// SpoolDir is the directory that holds the durable per-session spool files.
+	// Required.
+	SpoolDir string `yaml:"spoolDir"`
+	// Type selects the destination. Only "http" is supported; empty defaults to
+	// "http".
+	Type string `yaml:"type,omitempty"`
+	// HTTP configures the HTTP destination (required for type "http").
+	HTTP *RecordingHTTPSinkConfig `yaml:"http,omitempty"`
+	// Buffer bounds how much is delivered per destination call.
+	Buffer RecordingSinkBufferConfig `yaml:"buffer,omitempty"`
+	// Retry tunes the exponential backoff between failed delivery attempts.
+	Retry RecordingSinkRetryConfig `yaml:"retry,omitempty"`
+	// HeartbeatInterval, when > 0, emits a periodic sink liveness log.
+	HeartbeatInterval time.Duration `yaml:"heartbeatInterval,omitempty"`
+}
+
+// RecordingHTTPSinkConfig configures the HTTP recording destination.
+type RecordingHTTPSinkConfig struct {
+	// URL is the ingest endpoint. Required.
+	URL string `yaml:"url"`
+	// Auth selects the authentication mode: "" (none) or "bearer".
+	Auth string `yaml:"auth,omitempty"`
+	// BearerTokenEnv names the environment variable holding the bearer token.
+	// The token is never read from or written to config files, and never logged.
+	// Required (and must be set in the environment) when Auth is "bearer".
+	BearerTokenEnv string `yaml:"bearerTokenEnv,omitempty"`
+	// Timeout bounds a single delivery attempt. Zero selects the default.
+	Timeout time.Duration `yaml:"timeout,omitempty"`
+}
+
+// RecordingSinkBufferConfig bounds a delivery batch.
+type RecordingSinkBufferConfig struct {
+	// MaxLines caps records per destination call. Zero selects the default.
+	MaxLines int `yaml:"maxLines,omitempty"`
+	// MaxBytes caps payload bytes per destination call. Zero selects the default.
+	MaxBytes int `yaml:"maxBytes,omitempty"`
+}
+
+// RecordingSinkRetryConfig tunes delivery backoff.
+type RecordingSinkRetryConfig struct {
+	// InitialInterval is the first backoff after a failed delivery. Zero selects
+	// the default.
+	InitialInterval time.Duration `yaml:"initialInterval,omitempty"`
+	// MaxInterval is the ceiling the backoff doubles towards. Zero selects the
+	// default.
+	MaxInterval time.Duration `yaml:"maxInterval,omitempty"`
 }
 
 type WebAppConfig struct {
@@ -339,12 +395,77 @@ func (t *TLSConfig) Validate() error {
 
 func (r *RecordingConfig) Validate() error {
 	// Zero means "use the default"; only a non-zero override is range-checked.
-	if r.MaxChunkBytes == 0 {
-		return nil
+	if r.MaxChunkBytes != 0 &&
+		(r.MaxChunkBytes < minRecordingChunkBytes || r.MaxChunkBytes > maxRecordingChunkBytes) {
+		return fmt.Errorf("%w: maxChunkBytes must be between %d and %d", ErrInvalidChunkSize, minRecordingChunkBytes, maxRecordingChunkBytes)
 	}
 
-	if r.MaxChunkBytes < minRecordingChunkBytes || r.MaxChunkBytes > maxRecordingChunkBytes {
-		return fmt.Errorf("%w: maxChunkBytes must be between %d and %d", ErrInvalidChunkSize, minRecordingChunkBytes, maxRecordingChunkBytes)
+	if r.Sink != nil {
+		// The sink delivers envelope records, so it only makes sense with the
+		// envelope enabled. Fail loud rather than silently doing nothing.
+		if !r.Envelope {
+			return fmt.Errorf("%w: sink requires envelope: true", ErrInvalidSink)
+		}
+
+		if err := r.Sink.Validate(); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// Validate checks the recording sink configuration, failing loud at startup on
+// any predictable misconfiguration (including an unset bearer-token env var).
+func (s *RecordingSinkConfig) Validate() error {
+	if s.SpoolDir == "" {
+		return fmt.Errorf("%w: spoolDir is required", ErrInvalidSink)
+	}
+
+	// Empty type defaults to "http"; anything else is unsupported.
+	if s.Type != "" && s.Type != "http" {
+		return fmt.Errorf("%w: unsupported sink type %q (only \"http\" is supported)", ErrInvalidSink, s.Type)
+	}
+
+	if s.HTTP == nil {
+		return fmt.Errorf("%w: http block is required", ErrInvalidSink)
+	}
+
+	if err := s.HTTP.Validate(); err != nil {
+		return err
+	}
+
+	if s.Buffer.MaxLines < 0 {
+		return fmt.Errorf("%w: buffer.maxLines must not be negative", ErrInvalidSink)
+	}
+
+	if s.Buffer.MaxBytes < 0 {
+		return fmt.Errorf("%w: buffer.maxBytes must not be negative", ErrInvalidSink)
+	}
+
+	return nil
+}
+
+// Validate checks the HTTP recording sink destination.
+func (h *RecordingHTTPSinkConfig) Validate() error {
+	if h.URL == "" {
+		return fmt.Errorf("%w: http.url is required", ErrInvalidSink)
+	}
+
+	switch h.Auth {
+	case "", "bearer":
+	default:
+		return fmt.Errorf("%w: unsupported http.auth %q (use \"\" or \"bearer\")", ErrInvalidSink, h.Auth)
+	}
+
+	if h.Auth == "bearer" {
+		if h.BearerTokenEnv == "" {
+			return fmt.Errorf("%w: http.bearerTokenEnv is required for bearer auth", ErrInvalidSink)
+		}
+
+		if os.Getenv(h.BearerTokenEnv) == "" {
+			return fmt.Errorf("%w: bearer token env var %q is not set", ErrInvalidSink, h.BearerTokenEnv)
+		}
 	}
 
 	return nil

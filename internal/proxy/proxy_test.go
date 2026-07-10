@@ -137,7 +137,7 @@ func TestShutdown_ClosesAllComponents(t *testing.T) {
 	// Create and attach a real HTTP proxy
 	registry := prometheus.NewRegistry()
 
-	k8sConfig, err := kuberneteshandler.NewConfig(&gatewayconfig.AuditLogConfig{}, fullConfig.Recording, fullConfig.Kubernetes, metrics.RegisterRoundTripperMetrics(registry), zap.NewNop())
+	k8sConfig, err := kuberneteshandler.NewConfig(&gatewayconfig.AuditLogConfig{}, fullConfig.Recording, nil, fullConfig.Kubernetes, metrics.RegisterRoundTripperMetrics(registry), zap.NewNop())
 	require.NoError(t, err)
 
 	k8sHandler, err := kuberneteshandler.NewHandler(*k8sConfig)
@@ -168,6 +168,7 @@ func TestShutdown_ClosesAllComponents(t *testing.T) {
 	sshConfig, err := sshhandler.NewConfig(
 		&gatewayconfig.AuditLogConfig{},
 		fullConfig.Recording,
+		nil,
 		fullConfig.SSH,
 		zap.NewNop(),
 	)

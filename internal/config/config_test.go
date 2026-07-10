@@ -503,6 +503,161 @@ func TestRecordingConfig_Validate(t *testing.T) {
 	}
 }
 
+func TestRecordingConfig_ValidateSink(t *testing.T) {
+	const tokenEnv = "TEST_RECORDING_SINK_TOKEN"
+
+	validSink := func() *RecordingSinkConfig {
+		return &RecordingSinkConfig{
+			SpoolDir: "/var/lib/gateway/recordings",
+			Type:     "http",
+			HTTP: &RecordingHTTPSinkConfig{
+				URL:            "https://sink.internal/ingest",
+				Auth:           "bearer",
+				BearerTokenEnv: tokenEnv,
+			},
+		}
+	}
+
+	tests := []struct {
+		name        string
+		mutate      func(*RecordingConfig)
+		setToken    bool
+		wantErr     bool
+		errContains string
+	}{
+		{
+			name:     "valid http bearer sink with token set",
+			mutate:   func(c *RecordingConfig) { c.Sink = validSink() },
+			setToken: true,
+			wantErr:  false,
+		},
+		{
+			name: "sink without envelope is rejected",
+			mutate: func(c *RecordingConfig) {
+				c.Envelope = false
+				c.Sink = validSink()
+			},
+			setToken:    true,
+			wantErr:     true,
+			errContains: "requires",
+		},
+		{
+			name: "missing spool dir",
+			mutate: func(c *RecordingConfig) {
+				s := validSink()
+				s.SpoolDir = ""
+				c.Sink = s
+			},
+			setToken:    true,
+			wantErr:     true,
+			errContains: "spoolDir",
+		},
+		{
+			name: "unsupported sink type",
+			mutate: func(c *RecordingConfig) {
+				s := validSink()
+				s.Type = "kafka"
+				c.Sink = s
+			},
+			setToken:    true,
+			wantErr:     true,
+			errContains: "type",
+		},
+		{
+			name: "http block required",
+			mutate: func(c *RecordingConfig) {
+				s := validSink()
+				s.HTTP = nil
+				c.Sink = s
+			},
+			setToken:    true,
+			wantErr:     true,
+			errContains: "http",
+		},
+		{
+			name: "http url required",
+			mutate: func(c *RecordingConfig) {
+				s := validSink()
+				s.HTTP.URL = ""
+				c.Sink = s
+			},
+			setToken:    true,
+			wantErr:     true,
+			errContains: "url",
+		},
+		{
+			name: "bearer auth without token env name",
+			mutate: func(c *RecordingConfig) {
+				s := validSink()
+				s.HTTP.BearerTokenEnv = ""
+				c.Sink = s
+			},
+			setToken:    true,
+			wantErr:     true,
+			errContains: "bearerTokenEnv",
+		},
+		{
+			name:        "bearer auth with unset token env fails loud",
+			mutate:      func(c *RecordingConfig) { c.Sink = validSink() },
+			setToken:    false,
+			wantErr:     true,
+			errContains: "not set",
+		},
+		{
+			name: "unknown auth mode",
+			mutate: func(c *RecordingConfig) {
+				s := validSink()
+				s.HTTP.Auth = "basic"
+				c.Sink = s
+			},
+			setToken:    true,
+			wantErr:     true,
+			errContains: "auth",
+		},
+		{
+			name: "no auth is allowed",
+			mutate: func(c *RecordingConfig) {
+				s := validSink()
+				s.HTTP.Auth = ""
+				s.HTTP.BearerTokenEnv = ""
+				c.Sink = s
+			},
+			setToken: false,
+			wantErr:  false,
+		},
+		{
+			name: "negative buffer max lines",
+			mutate: func(c *RecordingConfig) {
+				s := validSink()
+				s.Buffer.MaxLines = -1
+				c.Sink = s
+			},
+			setToken:    true,
+			wantErr:     true,
+			errContains: "maxLines",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.setToken {
+				t.Setenv(tokenEnv, "a-secret-token")
+			}
+
+			cfg := RecordingConfig{Envelope: true}
+			tt.mutate(&cfg)
+
+			err := cfg.Validate()
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.errContains)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
 func TestKubernetesConfig_Validate(t *testing.T) {
 	tests := []struct {
 		name        string

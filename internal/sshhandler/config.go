@@ -18,6 +18,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"gateway/internal/config"
+	"gateway/internal/sessionrecorder"
 )
 
 var (
@@ -61,13 +62,16 @@ type Config struct {
 	userCertTTL      time.Duration
 	gatewayUsername  string
 
-	auditLog  *config.AuditLogConfig
-	recording *config.RecordingConfig
-	logger    *zap.Logger
+	auditLog   *config.AuditLogConfig
+	recording  *config.RecordingConfig
+	recordSink sessionrecorder.RecordSink
+	logger     *zap.Logger
 }
 
 // NewConfig creates an SSH handler config from the config package types.
-func NewConfig(auditLogConfig *config.AuditLogConfig, recordingConfig *config.RecordingConfig, sshCfg *config.SSHConfig, logger *zap.Logger) (*Config, error) {
+// recordSink is nil unless the reliable recording sink is enabled; when set it
+// receives envelope records for durable delivery.
+func NewConfig(auditLogConfig *config.AuditLogConfig, recordingConfig *config.RecordingConfig, recordSink sessionrecorder.RecordSink, sshCfg *config.SSHConfig, logger *zap.Logger) (*Config, error) {
 	caConfig, err := newCAFromConfig(&sshCfg.CA, logger)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create ca: %w", err)
@@ -106,9 +110,10 @@ func NewConfig(auditLogConfig *config.AuditLogConfig, recordingConfig *config.Re
 		userCertTTL:      userCertTTL,
 		gatewayUsername:  sshCfg.Gateway.Username,
 
-		auditLog:  auditLogConfig,
-		recording: recordingConfig,
-		logger:    logger,
+		auditLog:   auditLogConfig,
+		recording:  recordingConfig,
+		recordSink: recordSink,
+		logger:     logger,
 	}, nil
 }
 

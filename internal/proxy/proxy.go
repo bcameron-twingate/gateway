@@ -23,6 +23,7 @@ import (
 	"gateway/internal/httpproxy"
 	"gateway/internal/kuberneteshandler"
 	"gateway/internal/metrics"
+	"gateway/internal/recordingsink"
 	"gateway/internal/sessionrecorder"
 	"gateway/internal/sshhandler"
 	"gateway/internal/token"
@@ -39,6 +40,7 @@ type Proxy struct {
 	httpProxies   map[token.ResourceType]*httpproxy.Proxy
 	sshProxy      *sshhandler.SSHProxy
 	metricsServer *metrics.Server
+	recordingSink *recordingsink.Sink
 
 	listener     net.Listener
 	shutdownOnce sync.Once
@@ -57,8 +59,25 @@ func NewProxy(config *gatewayconfig.Config, registry *prometheus.Registry, logge
 		httpMetrics = metrics.RegisterHTTPMetrics(registry)
 	}
 
+	// Build the reliable recording sink once, shared by every handler. recordSink
+	// stays a true nil interface when the sink is disabled so handlers see no sink.
+	var (
+		recordingSink *recordingsink.Sink
+		recordSink    sessionrecorder.RecordSink
+	)
+
+	if config.Recording != nil && config.Recording.Sink != nil {
+		sink, err := newRecordingSink(config.Recording, registry, logger)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create recording sink: %w", err)
+		}
+
+		recordingSink = sink
+		recordSink = sink
+	}
+
 	if config.Kubernetes != nil {
-		k8sConfig, err := kuberneteshandler.NewConfig(&config.AuditLog, config.Recording, config.Kubernetes, roundTripperMetrics, logger)
+		k8sConfig, err := kuberneteshandler.NewConfig(&config.AuditLog, config.Recording, recordSink, config.Kubernetes, roundTripperMetrics, logger)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create Kubernetes config: %w", err)
 		}
@@ -95,7 +114,7 @@ func NewProxy(config *gatewayconfig.Config, registry *prometheus.Registry, logge
 	var sshProxy *sshhandler.SSHProxy
 
 	if config.SSH != nil {
-		sshConfig, err := sshhandler.NewConfig(&config.AuditLog, config.Recording, config.SSH, logger)
+		sshConfig, err := sshhandler.NewConfig(&config.AuditLog, config.Recording, recordSink, config.SSH, logger)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create SSH config: %w", err)
 		}
@@ -117,6 +136,7 @@ func NewProxy(config *gatewayconfig.Config, registry *prometheus.Registry, logge
 		httpProxies:   httpProxies,
 		sshProxy:      sshProxy,
 		metricsServer: metricsServer,
+		recordingSink: recordingSink,
 	}, nil
 }
 
@@ -263,6 +283,14 @@ func (p *Proxy) shutdown() {
 
 		if p.sshProxy != nil {
 			p.sshProxy.Shutdown(ctx)
+		}
+
+		// Stop recording delivery last so in-flight sessions can drain; undelivered
+		// records stay spooled for the next process to re-adopt.
+		if p.recordingSink != nil {
+			if err := p.recordingSink.Close(ctx); err != nil {
+				p.logger.Error("Failed to shut down recording sink", zap.Error(err))
+			}
 		}
 
 		if err := p.metricsServer.Shutdown(ctx); err != nil {

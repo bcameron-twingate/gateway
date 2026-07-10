@@ -9,11 +9,13 @@ import (
 
 	"gateway/internal/config"
 	"gateway/internal/metrics"
+	"gateway/internal/sessionrecorder"
 )
 
 type Config struct {
 	auditLog            *config.AuditLogConfig
 	recording           *config.RecordingConfig
+	recordSink          sessionrecorder.RecordSink
 	roundTripperMetrics *metrics.RoundTripperMetrics
 
 	bearerToken     string
@@ -22,10 +24,14 @@ type Config struct {
 	logger          *zap.Logger
 }
 
-func NewConfig(auditLogConfig *config.AuditLogConfig, recordingConfig *config.RecordingConfig, k8sConfig *config.KubernetesConfig, roundTripperMetrics *metrics.RoundTripperMetrics, logger *zap.Logger) (*Config, error) {
+// NewConfig creates a Kubernetes handler config. recordSink is nil unless the
+// reliable recording sink is enabled; when set it receives envelope records for
+// durable delivery.
+func NewConfig(auditLogConfig *config.AuditLogConfig, recordingConfig *config.RecordingConfig, recordSink sessionrecorder.RecordSink, k8sConfig *config.KubernetesConfig, roundTripperMetrics *metrics.RoundTripperMetrics, logger *zap.Logger) (*Config, error) {
 	cfg := &Config{
 		auditLog:            auditLogConfig,
 		recording:           recordingConfig,
+		recordSink:          recordSink,
 		roundTripperMetrics: roundTripperMetrics,
 		logger:              logger,
 	}

@@ -77,6 +77,9 @@ type asciicastRecorder struct {
 	emitter flushEmitter
 	// envelope, when set by WithEnvelope, selects the envelope emission path.
 	envelope *envelopeSettings
+	// sink, when set by WithSink, receives envelope records for durable delivery
+	// instead of the zap log path.
+	sink RecordSink
 
 	start         time.Time
 	header        string
@@ -111,7 +114,7 @@ func NewRecorder(logger *zap.Logger, opts ...RecorderOption) Recorder {
 		opt(r)
 	}
 
-	r.emitter = newEmitter(r.config.logger, r.envelope, r.start)
+	r.emitter = newEmitter(r.config.logger, r.envelope, r.sink, r.start)
 
 	if r.config.flushInterval > 0 {
 		r.flushTicker = time.NewTicker(r.config.flushInterval)

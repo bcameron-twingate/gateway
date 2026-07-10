@@ -28,6 +28,23 @@ type flushEmitter interface {
 	emit(header string, lines []string, isFinal bool, flushSeq int)
 }
 
+// RecordSink receives envelope records for durable, at-least-once delivery. It
+// is satisfied by *recordingsink.Sink. When a sink is configured (via WithSink)
+// the recorder routes records to it instead of the zap log path, so recordings
+// do not share fate with best-effort stdout logging.
+type RecordSink interface {
+	Enqueue(connID string, rec recording.Record) error
+}
+
+// WithSink routes envelope records to a durable sink instead of the zap log.
+// It only takes effect together with WithEnvelope (the sink delivers envelope
+// records); config validation guarantees the two are enabled together.
+func WithSink(sink RecordSink) RecorderOption {
+	return func(r *asciicastRecorder) {
+		r.sink = sink
+	}
+}
+
 // envelopeSettings carries the parameters supplied via WithEnvelope.
 type envelopeSettings struct {
 	meta          recording.SessionMeta
@@ -45,13 +62,16 @@ func WithEnvelope(meta recording.SessionMeta, maxChunkBytes int) RecorderOption 
 }
 
 // newEmitter selects the emission path: envelope when configured, legacy
-// otherwise.
-func newEmitter(logger *zap.Logger, envelope *envelopeSettings, start time.Time) flushEmitter {
+// otherwise. When sink is non-nil the envelope emitter routes records to it
+// rather than to the log.
+func newEmitter(logger *zap.Logger, envelope *envelopeSettings, sink RecordSink, start time.Time) flushEmitter {
 	if envelope != nil {
 		return &envelopeEmitter{
 			logger: logger,
 			enc:    recording.NewEncoder(envelope.meta, envelope.maxChunkBytes),
 			start:  start,
+			sink:   sink,
+			connID: envelope.meta.ConnID,
 		}
 	}
 
@@ -79,10 +99,14 @@ func (e *legacyEmitter) emit(header string, lines []string, isFinal bool, flushS
 // envelopeEmitter drives a recording.Encoder: session_start once, bounded
 // recording_chunk records (header on seq 1 only), and a structured session_end
 // on the final flush. flushSeq is unused — the encoder owns chunk sequencing.
+// When sink is set, records are enqueued to it for durable delivery instead of
+// being written to the zap log.
 type envelopeEmitter struct {
 	logger *zap.Logger
 	enc    *recording.Encoder
 	start  time.Time
+	sink   RecordSink
+	connID string
 }
 
 func (e *envelopeEmitter) emit(header string, lines []string, isFinal bool, _ int) {
@@ -100,5 +124,16 @@ func (e *envelopeEmitter) emit(header string, lines []string, isFinal bool, _ in
 }
 
 func (e *envelopeEmitter) log(rec recording.Record) {
+	if e.sink != nil {
+		// Reliable path: the record is durably spooled and delivered at-least-once.
+		// A spool write failure is logged loudly but never crashes the session.
+		if err := e.sink.Enqueue(e.connID, rec); err != nil {
+			e.logger.Error("failed to enqueue recording record to sink",
+				zap.String("conn_id", e.connID), zap.Error(err))
+		}
+
+		return
+	}
+
 	e.logger.Info(envelopeRecordingMessage, zap.Reflect("recording", rec))
 }

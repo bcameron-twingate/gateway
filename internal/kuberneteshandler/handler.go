@@ -30,9 +30,10 @@ import (
 var errUpstreamTLSConfigFailed = errors.New("failed to create upstream TLS config")
 
 type Handler struct {
-	proxy     http.Handler
-	auditLog  *config.AuditLogConfig
-	recording *config.RecordingConfig
+	proxy      http.Handler
+	auditLog   *config.AuditLogConfig
+	recording  *config.RecordingConfig
+	recordSink sessionrecorder.RecordSink
 }
 
 func NewHandler(cfg Config) (*Handler, error) {
@@ -50,9 +51,10 @@ func NewHandler(cfg Config) (*Handler, error) {
 	}
 
 	handler := &Handler{
-		proxy:     proxy,
-		auditLog:  cfg.auditLog,
-		recording: cfg.recording,
+		proxy:      proxy,
+		auditLog:   cfg.auditLog,
+		recording:  cfg.recording,
+		recordSink: cfg.recordSink,
 	}
 
 	return handler, nil
@@ -74,6 +76,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 			if h.recording != nil && h.recording.Envelope {
 				opts = append(opts, sessionrecorder.WithEnvelope(k8sSessionMeta(conn), h.recording.MaxChunkBytes))
+
+				if h.recordSink != nil {
+					opts = append(opts, sessionrecorder.WithSink(h.recordSink))
+				}
 			}
 
 			return sessionrecorder.NewRecorder(auditLogger, opts...)

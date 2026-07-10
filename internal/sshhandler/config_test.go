@@ -31,7 +31,7 @@ func TestNewConfig_Success(t *testing.T) {
 		CA: gatewayconfig.SSHCAConfig{},
 	}
 
-	config, err := NewConfig(auditLog, nil, sshConfig, zap.NewNop())
+	config, err := NewConfig(auditLog, nil, nil, sshConfig, zap.NewNop())
 	require.NoError(t, err)
 	require.NotNil(t, config)
 
@@ -56,7 +56,7 @@ func TestNewConfig_WithManualCA(t *testing.T) {
 		},
 	}
 
-	config, err := NewConfig(auditLog, nil, sshConfig, zap.NewNop())
+	config, err := NewConfig(auditLog, nil, nil, sshConfig, zap.NewNop())
 	require.NoError(t, err)
 	assert.NotNil(t, config)
 }
@@ -78,7 +78,7 @@ func TestNewConfig_InvalidManualCA(t *testing.T) {
 		},
 	}
 
-	config, err := NewConfig(auditLog, nil, sshConfig, zap.NewNop())
+	config, err := NewConfig(auditLog, nil, nil, sshConfig, zap.NewNop())
 	require.Error(t, err)
 	assert.Nil(t, config)
 	assert.Contains(t, err.Error(), "failed to create ca")

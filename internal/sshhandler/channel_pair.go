@@ -98,7 +98,15 @@ func (c *SSHChannelPair) recorderOptions() []sessionrecorder.RecorderOption {
 		ShellUser: c.sshUsername,
 	}
 
-	return []sessionrecorder.RecorderOption{sessionrecorder.WithEnvelope(meta, cfg.MaxChunkBytes)}
+	opts := []sessionrecorder.RecorderOption{sessionrecorder.WithEnvelope(meta, cfg.MaxChunkBytes)}
+
+	// When the reliable sink is enabled, route records to it (durable
+	// at-least-once) instead of the best-effort log path.
+	if c.sshChannelCtx.recordSink != nil {
+		opts = append(opts, sessionrecorder.WithSink(c.sshChannelCtx.recordSink))
+	}
+
+	return opts
 }
 
 func (c *SSHChannelPair) serve() {

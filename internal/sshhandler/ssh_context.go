@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 
 	"gateway/internal/config"
+	"gateway/internal/sessionrecorder"
 )
 
 // sshContext carries connection-level SSH metadata for audit logging.
@@ -22,6 +23,9 @@ type sshContext struct {
 	// Nil selects the legacy emission path. It flows to the session recorder so
 	// per-session identity (conn id, shell user) can populate the envelope.
 	recording *config.RecordingConfig
+	// recordSink, when set, receives envelope records for durable at-least-once
+	// delivery instead of the best-effort log path. Nil keeps records on the log.
+	recordSink sessionrecorder.RecordSink
 }
 
 func (s *sshContext) baseFields() map[string]any {

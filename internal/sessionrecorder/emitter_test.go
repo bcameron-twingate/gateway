@@ -108,6 +108,52 @@ func TestRecorder_EnvelopeMode_BurstSplitsWithHeaderOnceAndStructuredEnd(t *test
 	assert.NotEmpty(t, end.SHA256)
 }
 
+// fakeSink captures the records enqueued to it, in order.
+type fakeSink struct {
+	connIDs []string
+	records []recording.Record
+}
+
+func (f *fakeSink) Enqueue(connID string, rec recording.Record) error {
+	f.connIDs = append(f.connIDs, connID)
+	f.records = append(f.records, rec)
+
+	return nil
+}
+
+func TestRecorder_WithSink_RoutesRecordsToSinkNotLog(t *testing.T) {
+	testRegistry := prometheus.NewRegistry()
+	RegisterRecordedSessionMetrics("test", testRegistry)
+
+	core, logs := observer.New(zap.DebugLevel)
+	sink := &fakeSink{}
+
+	meta := recording.SessionMeta{ConnID: "conn-9", ShellUser: "ubuntu"}
+	r := NewRecorder(zap.New(core), WithEnvelope(meta, 1024), WithSink(sink)).(*asciicastRecorder)
+
+	require.NoError(t, r.WriteHeader(AsciicastHeader{Version: 2, Width: 80, Height: 24, User: "ubuntu"}))
+	require.NoError(t, r.WriteOutputEvent([]byte("hello world")))
+	r.Stop()
+
+	// Recordings must not ride the best-effort zap path when a sink is set.
+	for _, entry := range logs.All() {
+		assert.NotEqual(t, "session recording", entry.Message,
+			"records must go to the sink, not the log, when a sink is configured")
+	}
+
+	require.NotEmpty(t, sink.records)
+
+	_, isStart := sink.records[0].(*recording.SessionStart)
+	assert.True(t, isStart, "first enqueued record must be session_start")
+
+	_, isEnd := sink.records[len(sink.records)-1].(*recording.SessionEnd)
+	assert.True(t, isEnd, "last enqueued record must be session_end")
+
+	for _, connID := range sink.connIDs {
+		assert.Equal(t, "conn-9", connID, "every record must be keyed by the session conn id")
+	}
+}
+
 func TestRecorder_EnvelopeMode_EmptySessionStillStructured(t *testing.T) {
 	testRegistry := prometheus.NewRegistry()
 	RegisterRecordedSessionMetrics("test", testRegistry)

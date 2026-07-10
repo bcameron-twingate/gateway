@@ -200,6 +200,7 @@ func (p *SSHProxy) serveConn(ctx context.Context, conn connect.Conn) error {
 		username:      upstream.username,
 		clientVersion: string(downstreamSSHConn.ClientVersion()),
 		recording:     p.config.recording,
+		recordSink:    p.config.recordSink,
 	}
 
 	upstreamConfig, err := p.config.GetUpstreamConfig(ctx, upstream)
