@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -48,12 +49,41 @@ func newCertSource(tlsCfg config.TLSConfig, logger *zap.Logger) (certSource, err
 		)
 	}
 
-	// Static certificate served with loud startup validation.
+	// Static certificate served with loud startup validation. The returned
+	// reloader re-runs the same validation on every hot-reload, so a later swap
+	// to a CA/non-serverAuth/expired certificate is rejected in place of the
+	// currently served good leaf rather than served unvalidated (reload TOCTOU).
+	reloader := newValidatingCertReloader(tlsCfg, logger)
+
 	if err := validateStaticLeaf(tlsCfg, logger); err != nil {
 		return nil, err
 	}
 
-	return NewCertReloader(tlsCfg.CertificateFile, tlsCfg.PrivateKeyFile, logger), nil
+	return reloader, nil
+}
+
+// newValidatingCertReloader builds a CertReloader whose reload path re-validates
+// the freshly loaded leaf before adopting it. On validation failure load returns
+// an error, the reloader keeps the previously served leaf, and the watch loop
+// logs loudly — mirroring tlscert.LeafManager's last-good-cert behavior.
+func newValidatingCertReloader(tlsCfg config.TLSConfig, logger *zap.Logger) *CertReloader {
+	reloader := NewCertReloader(tlsCfg.CertificateFile, tlsCfg.PrivateKeyFile, logger)
+
+	sans := tlsCfg.AutoManage.SANs
+	reloader.validate = func(cert *tls.Certificate) error {
+		res, err := validateLeafCertificate(cert, sans, time.Now())
+		if err != nil {
+			return err
+		}
+
+		for _, warning := range res.Warnings {
+			logger.Warn("TLS certificate SAN coverage gap", zap.String("detail", warning))
+		}
+
+		return nil
+	}
+
+	return reloader
 }
 
 // validateStaticLeaf loads the configured certificate synchronously at startup
@@ -65,12 +95,7 @@ func validateStaticLeaf(tlsCfg config.TLSConfig, logger *zap.Logger) error {
 		return fmt.Errorf("failed to load TLS certificate: %w", err)
 	}
 
-	leaf, err := x509.ParseCertificate(pair.Certificate[0])
-	if err != nil {
-		return fmt.Errorf("failed to parse TLS certificate: %w", err)
-	}
-
-	res, err := tlscert.ValidateLeaf(leaf, tlsCfg.AutoManage.SANs)
+	res, err := validateLeafCertificate(&pair, tlsCfg.AutoManage.SANs, time.Now())
 	if err != nil {
 		return err
 	}
@@ -82,4 +107,23 @@ func validateStaticLeaf(tlsCfg config.TLSConfig, logger *zap.Logger) error {
 	}
 
 	return nil
+}
+
+// validateLeafCertificate parses the served leaf from a loaded key pair (falling
+// back to the raw chain when Leaf is unpopulated) and runs tlscert.ValidateLeaf
+// against it at the given reference time.
+func validateLeafCertificate(
+	cert *tls.Certificate, sans []string, now time.Time,
+) (tlscert.ValidationResult, error) {
+	leaf := cert.Leaf
+	if leaf == nil {
+		parsed, err := x509.ParseCertificate(cert.Certificate[0])
+		if err != nil {
+			return tlscert.ValidationResult{}, fmt.Errorf("failed to parse TLS certificate: %w", err)
+		}
+
+		leaf = parsed
+	}
+
+	return tlscert.ValidateLeaf(leaf, sans, now)
 }

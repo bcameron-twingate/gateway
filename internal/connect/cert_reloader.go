@@ -20,6 +20,14 @@ type CertReloader struct {
 	keyFile  string
 	logger   *zap.Logger
 
+	// validate, when non-nil, is run against a freshly loaded certificate before
+	// it replaces the currently served one. If it returns an error the new
+	// certificate is rejected and the previously served one is retained. It is
+	// nil on the stock upstream path (tls.autoManage unset), which loads without
+	// validation exactly as before; it is set only by the opt-in validated-static
+	// path (see newValidatingCertReloader) to close the reload TOCTOU gap.
+	validate func(cert *tls.Certificate) error
+
 	mu   sync.RWMutex
 	cert *tls.Certificate
 }
@@ -51,6 +59,12 @@ func (cr *CertReloader) load() error {
 	cert, err := tls.LoadX509KeyPair(cr.certFile, cr.keyFile)
 	if err != nil {
 		return err
+	}
+
+	if cr.validate != nil {
+		if err := cr.validate(&cert); err != nil {
+			return err
+		}
 	}
 
 	cr.mu.Lock()

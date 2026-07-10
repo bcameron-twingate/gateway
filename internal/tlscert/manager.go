@@ -31,6 +31,11 @@ type LeafManager struct {
 	caKeyFile  string
 	logger     *zap.Logger
 
+	// clock supplies the reference time for CA validity checks and leaf minting.
+	// It defaults to time.Now and is overridden only in tests; it is never a
+	// global mutable value.
+	clock func() time.Time
+
 	mu   sync.RWMutex
 	ca   *caSigner
 	cert *tls.Certificate
@@ -47,10 +52,11 @@ func NewLeafManager(sans []string, ttl time.Duration, caCertFile, caKeyFile stri
 		caCertFile: caCertFile,
 		caKeyFile:  caKeyFile,
 		logger:     logger,
+		clock:      time.Now,
 	}
 
 	if caCertFile != "" {
-		ca, err := loadCASigner(caCertFile, caKeyFile)
+		ca, err := loadCASigner(caCertFile, caKeyFile, m.clock())
 		if err != nil {
 			return nil, err
 		}
@@ -94,12 +100,14 @@ func (m *LeafManager) refresh() error {
 	ca := m.ca
 	m.mu.RUnlock()
 
-	cert, err := mintLeaf(m.sans, m.ttl, ca)
+	now := m.clock()
+
+	cert, err := mintLeaf(m.sans, m.ttl, ca, now)
 	if err != nil {
 		return fmt.Errorf("failed to mint TLS leaf: %w", err)
 	}
 
-	if _, err := ValidateLeaf(cert.Leaf, m.sans); err != nil {
+	if _, err := ValidateLeaf(cert.Leaf, m.sans, now); err != nil {
 		return fmt.Errorf("minted TLS leaf failed validation: %w", err)
 	}
 
@@ -136,7 +144,7 @@ func (m *LeafManager) runRefreshLoop(ctx context.Context) {
 // reloadCA re-reads the CA key pair from disk, so leaves minted after a CA
 // rotation chain to the new CA.
 func (m *LeafManager) reloadCA() error {
-	ca, err := loadCASigner(m.caCertFile, m.caKeyFile)
+	ca, err := loadCASigner(m.caCertFile, m.caKeyFile, m.clock())
 	if err != nil {
 		return err
 	}

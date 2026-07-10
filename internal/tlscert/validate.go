@@ -11,7 +11,12 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"time"
 )
+
+// nearExpiryWindow is how close to NotAfter a leaf may be before ValidateLeaf
+// emits a (non-fatal) near-expiry warning, giving operators lead time to rotate.
+const nearExpiryWindow = 14 * 24 * time.Hour
 
 var (
 	// ErrCertIsCA is returned when a CA certificate is configured as the served
@@ -27,6 +32,14 @@ var (
 	ErrMissingServerAuth = errors.New(
 		"configured TLS certificate is missing the serverAuth extended key usage; " +
 			"it cannot be used as a TLS server certificate")
+
+	// ErrLeafNotYetValid is returned when the leaf's validity window has not
+	// started yet; it would fail every handshake until then.
+	ErrLeafNotYetValid = errors.New("configured TLS certificate is not yet valid")
+
+	// ErrLeafExpired is returned when the leaf has expired; it would fail every
+	// handshake. Failing loudly at validation time beats an opaque runtime error.
+	ErrLeafExpired = errors.New("configured TLS certificate has expired")
 )
 
 // ValidationResult reports what a served leaf covers and any non-fatal concerns.
@@ -42,12 +55,13 @@ type ValidationResult struct {
 }
 
 // ValidateLeaf performs loud validation of a certificate intended to be served
-// as a TLS server leaf. It returns a hard error for misprovisioning that breaks
-// TLS outright (a CA certificate served as a leaf, or extended key usages that
-// exclude serverAuth), and populates Warnings with each expectedSAN the leaf
-// does not cover. A certificate with no extended key usages is treated as valid
-// for any usage, matching the Go TLS stack.
-func ValidateLeaf(cert *x509.Certificate, expectedSANs []string) (ValidationResult, error) {
+// as a TLS server leaf, using now as the reference time. It returns a hard error
+// for misprovisioning that breaks TLS outright (a CA certificate served as a
+// leaf, extended key usages that exclude serverAuth, or a certificate outside
+// its validity window), and populates Warnings with a near-expiry notice and
+// each expectedSAN the leaf does not cover. A certificate with no extended key
+// usages is treated as valid for any usage, matching the Go TLS stack.
+func ValidateLeaf(cert *x509.Certificate, expectedSANs []string, now time.Time) (ValidationResult, error) {
 	var res ValidationResult
 
 	if cert.IsCA {
@@ -58,7 +72,22 @@ func ValidateLeaf(cert *x509.Certificate, expectedSANs []string) (ValidationResu
 		return res, ErrMissingServerAuth
 	}
 
+	if now.Before(cert.NotBefore) {
+		return res, fmt.Errorf("%w (valid from %s)", ErrLeafNotYetValid,
+			cert.NotBefore.Format(time.RFC3339))
+	}
+
+	if now.After(cert.NotAfter) {
+		return res, fmt.Errorf("%w (expired at %s)", ErrLeafExpired,
+			cert.NotAfter.Format(time.RFC3339))
+	}
+
 	res.SANs = leafSANs(cert)
+
+	if cert.NotAfter.Sub(now) < nearExpiryWindow {
+		res.Warnings = append(res.Warnings,
+			"certificate expires soon, at "+cert.NotAfter.Format(time.RFC3339))
+	}
 
 	for _, want := range expectedSANs {
 		if cert.VerifyHostname(want) != nil {

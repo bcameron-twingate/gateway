@@ -20,7 +20,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// selfSigned builds a self-signed certificate from tmpl for use in tests.
+// selfSigned builds a self-signed certificate from tmpl for use in tests. When
+// tmpl leaves NotBefore/NotAfter unset it defaults to a wide validity window
+// (one hour ago to one year out) so far-future-expiry is the norm; tests that
+// exercise the validity-window checks pre-set the window explicitly.
 func selfSigned(t *testing.T, tmpl *x509.Certificate) *x509.Certificate {
 	t.Helper()
 
@@ -31,8 +34,13 @@ func selfSigned(t *testing.T, tmpl *x509.Certificate) *x509.Certificate {
 		tmpl.SerialNumber = big.NewInt(1)
 	}
 
-	tmpl.NotBefore = time.Now().Add(-time.Hour)
-	tmpl.NotAfter = time.Now().Add(time.Hour)
+	if tmpl.NotBefore.IsZero() {
+		tmpl.NotBefore = time.Now().Add(-time.Hour)
+	}
+
+	if tmpl.NotAfter.IsZero() {
+		tmpl.NotAfter = time.Now().Add(365 * 24 * time.Hour)
+	}
 
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, priv)
 	require.NoError(t, err)
@@ -48,14 +56,24 @@ func selfSigned(t *testing.T, tmpl *x509.Certificate) *x509.Certificate {
 func writeCAFiles(t *testing.T, dir string) (certFile, keyFile string, caCert *x509.Certificate) {
 	t.Helper()
 
+	return writeCAFilesWindow(t, dir, time.Now().Add(-time.Hour), time.Now().Add(365*24*time.Hour))
+}
+
+// writeCAFilesWindow is writeCAFiles with an explicit validity window, for
+// exercising expired / not-yet-valid CA rejection.
+func writeCAFilesWindow(
+	t *testing.T, dir string, notBefore, notAfter time.Time,
+) (certFile, keyFile string, caCert *x509.Certificate) {
+	t.Helper()
+
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, err)
 
 	tmpl := &x509.Certificate{
 		SerialNumber:          big.NewInt(1),
 		Subject:               pkix.Name{CommonName: "test-ca"},
-		NotBefore:             time.Now().Add(-time.Hour),
-		NotAfter:              time.Now().Add(24 * time.Hour),
+		NotBefore:             notBefore,
+		NotAfter:              notAfter,
 		KeyUsage:              x509.KeyUsageCertSign,
 		BasicConstraintsValid: true,
 		IsCA:                  true,
@@ -125,10 +143,13 @@ func TestValidateLeaf(t *testing.T) {
 		IPAddresses:           []net.IP{net.ParseIP("10.0.0.11")},
 	})
 
+	now := time.Now()
+
 	tests := []struct {
 		name         string
 		cert         *x509.Certificate
 		expectedSANs []string
+		now          time.Time
 		wantErr      error
 		wantSANs     []string
 		wantWarnings int
@@ -139,6 +160,44 @@ func TestValidateLeaf(t *testing.T) {
 			expectedSANs: []string{"ssh1.internal", "10.0.0.11"},
 			wantSANs:     []string{"ssh1.internal", "10.0.0.11"},
 			wantWarnings: 0,
+		},
+		{
+			name: "expired leaf is rejected",
+			cert: selfSigned(t, &x509.Certificate{
+				Subject:               pkix.Name{CommonName: "expired"},
+				ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+				BasicConstraintsValid: true,
+				DNSNames:              []string{"host.internal"},
+				NotBefore:             now.Add(-2 * time.Hour),
+				NotAfter:              now.Add(-time.Hour),
+			}),
+			wantErr: ErrLeafExpired,
+		},
+		{
+			name: "not-yet-valid leaf is rejected",
+			cert: selfSigned(t, &x509.Certificate{
+				Subject:               pkix.Name{CommonName: "future"},
+				ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+				BasicConstraintsValid: true,
+				DNSNames:              []string{"host.internal"},
+				NotBefore:             now.Add(time.Hour),
+				NotAfter:              now.Add(2 * time.Hour),
+			}),
+			wantErr: ErrLeafNotYetValid,
+		},
+		{
+			name: "leaf near expiry is accepted with a warning",
+			cert: selfSigned(t, &x509.Certificate{
+				Subject:               pkix.Name{CommonName: "near-expiry"},
+				ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+				BasicConstraintsValid: true,
+				DNSNames:              []string{"host.internal"},
+				NotBefore:             now.Add(-time.Hour),
+				NotAfter:              now.Add(7 * 24 * time.Hour),
+			}),
+			expectedSANs: []string{"host.internal"},
+			wantSANs:     []string{"host.internal"},
+			wantWarnings: 1,
 		},
 		{
 			name: "CA certificate served as leaf is rejected",
@@ -180,7 +239,12 @@ func TestValidateLeaf(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			res, err := ValidateLeaf(tt.cert, tt.expectedSANs)
+			at := tt.now
+			if at.IsZero() {
+				at = now
+			}
+
+			res, err := ValidateLeaf(tt.cert, tt.expectedSANs, at)
 
 			if tt.wantErr != nil {
 				require.ErrorIs(t, err, tt.wantErr)

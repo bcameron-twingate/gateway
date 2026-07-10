@@ -29,6 +29,17 @@ var (
 	// ErrAutoLeafCAKeyType is returned when the CA private key does not implement
 	// crypto.Signer.
 	ErrAutoLeafCAKeyType = errors.New("configured autoLeaf CA private key is not a signing key")
+
+	// ErrAutoLeafCANotYetValid is returned when the configured signing CA's
+	// validity window has not started yet. Signing leaves with it would produce
+	// certificates that fail every handshake, so we fail loudly at startup.
+	ErrAutoLeafCANotYetValid = errors.New(
+		"configured autoLeaf CA certificate is not yet valid; it cannot sign leaves")
+
+	// ErrAutoLeafCAExpired is returned when the configured signing CA has expired.
+	// Leaves it signs would fail every handshake, so we fail loudly at startup.
+	ErrAutoLeafCAExpired = errors.New(
+		"configured autoLeaf CA certificate has expired; it cannot sign leaves")
 )
 
 // caSigner holds a loaded X.509 CA used to sign minted leaves.
@@ -37,8 +48,11 @@ type caSigner struct {
 	key  crypto.Signer
 }
 
-// loadCASigner loads and validates an operator-supplied X.509 CA key pair.
-func loadCASigner(certFile, keyFile string) (*caSigner, error) {
+// loadCASigner loads and validates an operator-supplied X.509 CA key pair. The
+// now reference time is used to reject a CA whose validity window does not
+// currently contain it, so an expired or not-yet-valid CA fails loudly at
+// startup rather than silently signing leaves that break every handshake.
+func loadCASigner(certFile, keyFile string, now time.Time) (*caSigner, error) {
 	pair, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load autoLeaf CA key pair: %w", err)
@@ -53,6 +67,16 @@ func loadCASigner(certFile, keyFile string) (*caSigner, error) {
 		return nil, ErrAutoLeafCANotCA
 	}
 
+	if now.Before(caCert.NotBefore) {
+		return nil, fmt.Errorf("%w (valid from %s)", ErrAutoLeafCANotYetValid,
+			caCert.NotBefore.Format(time.RFC3339))
+	}
+
+	if now.After(caCert.NotAfter) {
+		return nil, fmt.Errorf("%w (expired at %s)", ErrAutoLeafCAExpired,
+			caCert.NotAfter.Format(time.RFC3339))
+	}
+
 	signer, ok := pair.PrivateKey.(crypto.Signer)
 	if !ok {
 		return nil, ErrAutoLeafCAKeyType
@@ -61,10 +85,12 @@ func loadCASigner(certFile, keyFile string) (*caSigner, error) {
 	return &caSigner{cert: caCert, key: signer}, nil
 }
 
-// mintLeaf creates a fresh ed25519 server leaf covering sans and valid for ttl.
-// When ca is non-nil the leaf is signed by it and the CA certificate is appended
-// to the served chain; otherwise the leaf is self-signed (waterfall behavior).
-func mintLeaf(sans []string, ttl time.Duration, ca *caSigner) (*tls.Certificate, error) {
+// mintLeaf creates a fresh ed25519 server leaf covering sans and valid for ttl,
+// measured from the now reference time. When ca is non-nil the leaf is signed by
+// it, the CA certificate is appended to the served chain, and the leaf's NotAfter
+// is capped at the CA's NotAfter so a leaf never outlives its signer; otherwise
+// the leaf is self-signed (waterfall behavior).
+func mintLeaf(sans []string, ttl time.Duration, ca *caSigner, now time.Time) (*tls.Certificate, error) {
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate leaf key: %w", err)
@@ -79,12 +105,29 @@ func mintLeaf(sans []string, ttl time.Duration, ca *caSigner) (*tls.Certificate,
 
 	dnsNames, ipAddrs := splitSANs(sans)
 
-	now := time.Now()
+	notAfter := now.Add(ttl)
+
+	var (
+		parent    *x509.Certificate
+		signerKey crypto.Signer = priv
+	)
+
+	if ca != nil {
+		parent = ca.cert
+		signerKey = ca.key
+
+		// Never mint a leaf that outlives its signer: an operator monitoring the
+		// leaf's expiry would otherwise miss the CA expiring underneath it.
+		if ca.cert.NotAfter.Before(notAfter) {
+			notAfter = ca.cert.NotAfter
+		}
+	}
+
 	template := &x509.Certificate{
 		SerialNumber:          serial,
 		Subject:               pkix.Name{CommonName: commonName(sans)},
 		NotBefore:             now.Add(-clockSkewAllowance),
-		NotAfter:              now.Add(ttl),
+		NotAfter:              notAfter,
 		KeyUsage:              x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,
@@ -93,13 +136,8 @@ func mintLeaf(sans []string, ttl time.Duration, ca *caSigner) (*tls.Certificate,
 		IPAddresses:           ipAddrs,
 	}
 
-	parent := template
-
-	var signerKey crypto.Signer = priv
-
-	if ca != nil {
-		parent = ca.cert
-		signerKey = ca.key
+	if parent == nil {
+		parent = template
 	}
 
 	der, err := x509.CreateCertificate(rand.Reader, template, parent, pub, signerKey)

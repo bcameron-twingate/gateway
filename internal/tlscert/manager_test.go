@@ -24,7 +24,7 @@ func requireServesSANs(t *testing.T, cert *tls.Certificate, sans []string) {
 		require.NoErrorf(t, cert.Leaf.VerifyHostname(san), "leaf should cover SAN %q", san)
 	}
 
-	res, err := ValidateLeaf(cert.Leaf, sans)
+	res, err := ValidateLeaf(cert.Leaf, sans, time.Now())
 	require.NoError(t, err)
 	assert.Empty(t, res.Warnings)
 }
@@ -32,7 +32,7 @@ func requireServesSANs(t *testing.T, cert *tls.Certificate, sans []string) {
 func TestNewLeafManager_SelfSigned(t *testing.T) {
 	sans := []string{"10.0.0.11", "ssh1.internal"}
 
-	mgr, err := NewLeafManager(sans, time.Hour, "", "", zap.NewNop())
+	mgr, err := NewLeafManager(sans, 90*24*time.Hour, "", "", zap.NewNop())
 	require.NoError(t, err)
 
 	cert, err := mgr.GetCertificate(nil)
@@ -46,7 +46,7 @@ func TestNewLeafManager_CASigned(t *testing.T) {
 	sans := []string{"10.0.0.12", "ssh2.internal"}
 	certFile, keyFile, caCert := writeCAFiles(t, t.TempDir())
 
-	mgr, err := NewLeafManager(sans, time.Hour, certFile, keyFile, zap.NewNop())
+	mgr, err := NewLeafManager(sans, 90*24*time.Hour, certFile, keyFile, zap.NewNop())
 	require.NoError(t, err)
 
 	cert, err := mgr.GetCertificate(nil)
@@ -68,6 +68,54 @@ func TestNewLeafManager_CANotCARejected(t *testing.T) {
 	require.ErrorIs(t, err, ErrAutoLeafCANotCA)
 }
 
+func TestNewLeafManager_ExpiredCARejected(t *testing.T) {
+	// A CA whose validity window has already ended must fail loudly at startup
+	// rather than silently signing leaves that break every handshake.
+	now := time.Now()
+	certFile, keyFile, _ := writeCAFilesWindow(t, t.TempDir(), now.Add(-48*time.Hour), now.Add(-time.Hour))
+
+	_, err := NewLeafManager([]string{"10.0.0.1"}, time.Hour, certFile, keyFile, zap.NewNop())
+	require.ErrorIs(t, err, ErrAutoLeafCAExpired)
+}
+
+func TestNewLeafManager_NotYetValidCARejected(t *testing.T) {
+	now := time.Now()
+	certFile, keyFile, _ := writeCAFilesWindow(t, t.TempDir(), now.Add(time.Hour), now.Add(48*time.Hour))
+
+	_, err := NewLeafManager([]string{"10.0.0.1"}, time.Hour, certFile, keyFile, zap.NewNop())
+	require.ErrorIs(t, err, ErrAutoLeafCANotYetValid)
+}
+
+func TestMintLeaf_NotAfterClampedToCA(t *testing.T) {
+	// A leaf must never outlive its signing CA: with a TTL longer than the CA's
+	// remaining validity, the minted leaf's NotAfter is clamped to the CA's.
+	now := time.Now()
+	caNotAfter := now.Add(time.Hour)
+	certFile, keyFile, _ := writeCAFilesWindow(t, t.TempDir(), now.Add(-time.Hour), caNotAfter)
+
+	ca, err := loadCASigner(certFile, keyFile, now)
+	require.NoError(t, err)
+
+	cert, err := mintLeaf([]string{"10.0.0.1"}, 24*time.Hour, ca, now)
+	require.NoError(t, err)
+	assert.WithinDuration(t, caNotAfter, cert.Leaf.NotAfter, time.Second,
+		"leaf NotAfter should be clamped to the CA NotAfter")
+}
+
+func TestMintLeaf_NotAfterUsesTTLWhenWithinCA(t *testing.T) {
+	// When the TTL fits inside the CA's remaining validity, the leaf uses the TTL.
+	now := time.Now()
+	certFile, keyFile, _ := writeCAFilesWindow(t, t.TempDir(), now.Add(-time.Hour), now.Add(30*24*time.Hour))
+
+	ca, err := loadCASigner(certFile, keyFile, now)
+	require.NoError(t, err)
+
+	cert, err := mintLeaf([]string{"10.0.0.1"}, time.Hour, ca, now)
+	require.NoError(t, err)
+	assert.WithinDuration(t, now.Add(time.Hour), cert.Leaf.NotAfter, time.Second,
+		"leaf NotAfter should follow the TTL when it fits within the CA window")
+}
+
 func TestNewLeafManager_MissingCAFile(t *testing.T) {
 	_, err := NewLeafManager([]string{"10.0.0.1"}, time.Hour, "/nonexistent/ca.crt", "/nonexistent/ca.key", zap.NewNop())
 	require.Error(t, err)
@@ -76,7 +124,7 @@ func TestNewLeafManager_MissingCAFile(t *testing.T) {
 func TestLeafManager_RefreshProducesNewCert(t *testing.T) {
 	sans := []string{"10.0.0.11"}
 
-	mgr, err := NewLeafManager(sans, time.Hour, "", "", zap.NewNop())
+	mgr, err := NewLeafManager(sans, 90*24*time.Hour, "", "", zap.NewNop())
 	require.NoError(t, err)
 
 	first, err := mgr.GetCertificate(nil)

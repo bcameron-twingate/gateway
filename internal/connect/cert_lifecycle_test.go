@@ -15,13 +15,49 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fsnotify/fsnotify"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	"gateway/internal/config"
 	"gateway/internal/tlscert"
 )
+
+// writeCertPair self-signs tmpl (defaulting its validity window and serial) and
+// writes the resulting certificate and ed25519 key to certFile/keyFile, so tests
+// can atomically swap the served material.
+func writeCertPair(t *testing.T, certFile, keyFile string, tmpl *x509.Certificate) {
+	t.Helper()
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+
+	if tmpl.SerialNumber == nil {
+		tmpl.SerialNumber = big.NewInt(1)
+	}
+
+	if tmpl.NotBefore.IsZero() {
+		tmpl.NotBefore = time.Now().Add(-time.Hour)
+	}
+
+	if tmpl.NotAfter.IsZero() {
+		tmpl.NotAfter = time.Now().Add(24 * time.Hour)
+	}
+
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, priv)
+	require.NoError(t, err)
+
+	keyDER, err := x509.MarshalPKCS8PrivateKey(priv)
+	require.NoError(t, err)
+
+	require.NoError(t, os.WriteFile(certFile,
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600))
+	require.NoError(t, os.WriteFile(keyFile,
+		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0o600))
+}
 
 // writeGoodLeaf writes a valid ed25519 server leaf (serverAuth, not a CA) and its
 // key into dir, returning their paths.
@@ -93,6 +129,73 @@ func TestNewCertSource_StaticValidationPassesGoodLeaf(t *testing.T) {
 
 	_, ok := src.(*CertReloader)
 	assert.True(t, ok, "validated static path still hot-reloads via CertReloader")
+}
+
+// TestValidatingReloader_RejectsInvalidReload verifies the R6 fix: a hot-reload
+// that swaps in an invalid certificate (a CA cert) is rejected, the previously
+// served good leaf is retained, and the failure is logged loudly; a subsequent
+// swap to another valid leaf is adopted.
+func TestValidatingReloader_RejectsInvalidReload(t *testing.T) {
+	dir := t.TempDir()
+	certFile := filepath.Join(dir, "tls.crt")
+	keyFile := filepath.Join(dir, "tls.key")
+
+	sans := []string{"ssh1.internal"}
+	writeCertPair(t, certFile, keyFile, &x509.Certificate{
+		Subject:               pkix.Name{CommonName: "gateway"},
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		DNSNames:              sans,
+	})
+
+	core, logs := observer.New(zapcore.ErrorLevel)
+	logger := zap.New(core)
+
+	reloader := newValidatingCertReloader(config.TLSConfig{
+		CertificateFile: certFile,
+		PrivateKeyFile:  keyFile,
+		AutoManage:      &config.TLSAutoManageConfig{SANs: sans},
+	}, logger)
+
+	require.NoError(t, reloader.load(), "initial valid leaf should load")
+
+	first, err := reloader.GetCertificate(nil)
+	require.NoError(t, err)
+	require.NotNil(t, first)
+
+	// Swap in a CA certificate (invalid as a served leaf) and drive a reload.
+	writeCertPair(t, certFile, keyFile, &x509.Certificate{
+		Subject:               pkix.Name{CommonName: "ca"},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+		KeyUsage:              x509.KeyUsageCertSign,
+	})
+
+	require.NoError(t,
+		reloader.handleWatchEvent(fsnotify.Event{Name: certFile, Op: fsnotify.Write}, nil))
+
+	afterBad, err := reloader.GetCertificate(nil)
+	require.NoError(t, err)
+	assert.Same(t, first, afterBad, "invalid reload must retain the previous good leaf")
+	assert.Positive(t, logs.Len(), "invalid reload must be logged loudly")
+
+	// Swap in a different valid leaf and confirm it IS adopted.
+	writeCertPair(t, certFile, keyFile, &x509.Certificate{
+		SerialNumber:          big.NewInt(2),
+		Subject:               pkix.Name{CommonName: "gateway-2"},
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		DNSNames:              sans,
+	})
+
+	require.NoError(t,
+		reloader.handleWatchEvent(fsnotify.Event{Name: certFile, Op: fsnotify.Write}, nil))
+
+	afterGood, err := reloader.GetCertificate(nil)
+	require.NoError(t, err)
+	assert.NotSame(t, first, afterGood, "a valid reload must be adopted")
+	assert.NotNil(t, afterGood.Leaf)
+	require.NoError(t, afterGood.Leaf.VerifyHostname("ssh1.internal"))
 }
 
 func TestNewCertSource_AutoLeafServesMintedCert(t *testing.T) {
