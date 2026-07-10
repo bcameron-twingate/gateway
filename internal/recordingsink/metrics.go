@@ -9,11 +9,13 @@ import "github.com/prometheus/client_golang/prometheus"
 // are nil-safe: a nil *Metrics no-ops, so the sink runs without metrics in tests
 // and wherever a registry is not supplied.
 type Metrics struct {
-	spooled   prometheus.Counter
-	delivered prometheus.Counter
-	failures  prometheus.Counter
-	completed prometheus.Counter
-	active    prometheus.Gauge
+	spooled    prometheus.Counter
+	delivered  prometheus.Counter
+	failures   prometheus.Counter
+	completed  prometheus.Counter
+	dropped    prometheus.Counter
+	active     prometheus.Gauge
+	spoolBytes prometheus.Gauge
 }
 
 // RegisterMetrics registers and returns the recording-sink metrics under
@@ -40,14 +42,24 @@ func RegisterMetrics(namespace string, registry *prometheus.Registry) *Metrics {
 			Name:      "recording_sink_sessions_completed_total",
 			Help:      "Recording sessions fully delivered and removed from the spool.",
 		}),
+		dropped: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: namespace,
+			Name:      "recording_sink_records_dropped_total",
+			Help:      "Recording envelope records dropped because the spool was at its configured byte ceiling.",
+		}),
 		active: prometheus.NewGauge(prometheus.GaugeOpts{
 			Namespace: namespace,
 			Name:      "recording_sink_active_sessions",
 			Help:      "Recording sessions currently spooled and awaiting full delivery.",
 		}),
+		spoolBytes: prometheus.NewGauge(prometheus.GaugeOpts{
+			Namespace: namespace,
+			Name:      "recording_sink_spool_bytes",
+			Help:      "Total bytes currently held in the local recording spool awaiting delivery.",
+		}),
 	}
 
-	registry.MustRegister(m.spooled, m.delivered, m.failures, m.completed, m.active)
+	registry.MustRegister(m.spooled, m.delivered, m.failures, m.completed, m.dropped, m.active, m.spoolBytes)
 
 	return m
 }
@@ -91,4 +103,20 @@ func (m *Metrics) sessionCompleted() {
 
 	m.completed.Inc()
 	m.active.Dec()
+}
+
+func (m *Metrics) recordDropped() {
+	if m == nil {
+		return
+	}
+
+	m.dropped.Inc()
+}
+
+func (m *Metrics) setSpoolBytes(n int64) {
+	if m == nil {
+		return
+	}
+
+	m.spoolBytes.Set(float64(n))
 }

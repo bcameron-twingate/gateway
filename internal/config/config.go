@@ -6,7 +6,9 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -91,6 +93,12 @@ type RecordingSinkConfig struct {
 	Retry RecordingSinkRetryConfig `yaml:"retry,omitempty"`
 	// HeartbeatInterval, when > 0, emits a periodic sink liveness log.
 	HeartbeatInterval time.Duration `yaml:"heartbeatInterval,omitempty"`
+	// MaxSpoolBytes caps the total bytes held across all per-session spools. Zero
+	// (the default) means unbounded. When the ceiling is reached the sink refuses
+	// further records (loudly, with a metric) rather than risking disk exhaustion
+	// during a prolonged destination outage; affected recordings become incomplete
+	// but the gateway stays healthy.
+	MaxSpoolBytes int64 `yaml:"maxSpoolBytes,omitempty"`
 }
 
 // RecordingHTTPSinkConfig configures the HTTP recording destination.
@@ -443,6 +451,22 @@ func (s *RecordingSinkConfig) Validate() error {
 		return fmt.Errorf("%w: buffer.maxBytes must not be negative", ErrInvalidSink)
 	}
 
+	if s.Retry.InitialInterval < 0 {
+		return fmt.Errorf("%w: retry.initialInterval must not be negative", ErrInvalidSink)
+	}
+
+	if s.Retry.MaxInterval < 0 {
+		return fmt.Errorf("%w: retry.maxInterval must not be negative", ErrInvalidSink)
+	}
+
+	if s.HeartbeatInterval < 0 {
+		return fmt.Errorf("%w: heartbeatInterval must not be negative", ErrInvalidSink)
+	}
+
+	if s.MaxSpoolBytes < 0 {
+		return fmt.Errorf("%w: maxSpoolBytes must not be negative", ErrInvalidSink)
+	}
+
 	return nil
 }
 
@@ -450,6 +474,24 @@ func (s *RecordingSinkConfig) Validate() error {
 func (h *RecordingHTTPSinkConfig) Validate() error {
 	if h.URL == "" {
 		return fmt.Errorf("%w: http.url is required", ErrInvalidSink)
+	}
+
+	// Parse the URL at startup (fail loud) and require TLS: recordings and the
+	// bearer token must never travel in cleartext. Plain http is allowed only to a
+	// loopback host for local development.
+	parsed, err := url.Parse(h.URL)
+	if err != nil {
+		return fmt.Errorf("%w: http.url is not a valid URL: %w", ErrInvalidSink, err)
+	}
+
+	switch parsed.Scheme {
+	case "https":
+	case "http":
+		if !isLoopbackHost(parsed.Hostname()) {
+			return fmt.Errorf("%w: http.url must use https (plain http is allowed only for a loopback host)", ErrInvalidSink)
+		}
+	default:
+		return fmt.Errorf("%w: http.url must use https (got scheme %q)", ErrInvalidSink, parsed.Scheme)
 	}
 
 	switch h.Auth {
@@ -469,6 +511,19 @@ func (h *RecordingHTTPSinkConfig) Validate() error {
 	}
 
 	return nil
+}
+
+// isLoopbackHost reports whether host is localhost or a loopback IP literal.
+func isLoopbackHost(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+
+	return false
 }
 
 func (k *KubernetesConfig) Validate() error {

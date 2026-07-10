@@ -109,15 +109,18 @@ func (SessionStart) isRecord()          {}
 // continuations. Events is guaranteed valid UTF-8 (L10) and Bytes reports its
 // length so consumers can verify reassembly (L4).
 type Chunk struct {
-	SchemaVersion string          `json:"schema_version"`
-	Type          string          `json:"type"`
-	ConnID        string          `json:"conn_id,omitempty"`
-	Seq           int             `json:"seq"`
-	Final         bool            `json:"final"`
-	Header        json.RawMessage `json:"header,omitempty"`
-	Events        string          `json:"events"`
-	Bytes         int             `json:"bytes"`
-	Encoding      string          `json:"encoding"`
+	SchemaVersion string `json:"schema_version"`
+	Type          string `json:"type"`
+	ConnID        string `json:"conn_id,omitempty"`
+	Seq           int    `json:"seq"`
+	// Final is advisory. A session's terminal flush often carries no events, so no
+	// chunk is guaranteed to be flagged Final; consumers must use the session_end
+	// record as the authoritative end-of-session marker.
+	Final    bool            `json:"final"`
+	Header   json.RawMessage `json:"header,omitempty"`
+	Events   string          `json:"events"`
+	Bytes    int             `json:"bytes"`
+	Encoding string          `json:"encoding"`
 }
 
 // RecordType implements Record.
@@ -127,6 +130,13 @@ func (Chunk) isRecord()          {}
 // SessionEnd is emitted once, after the final chunk. It is a structured record
 // rather than a message string (L5) and carries the totals and integrity digest
 // needed to verify a complete reassembly (L9).
+//
+// SHA256 is a completeness/corruption checksum over the concatenated chunk event
+// payloads, not a tamper seal: it is a plain digest (no HMAC/signature) that
+// travels in the same envelope over the same channel, and it does not cover the
+// session_start identity/authz metadata. It detects lost, reordered, or
+// truncated chunks; it does not prove authenticity against an actor who can
+// rewrite the stream.
 type SessionEnd struct {
 	SchemaVersion   string  `json:"schema_version"`
 	Type            string  `json:"type"`

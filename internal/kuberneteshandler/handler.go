@@ -14,6 +14,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/google/uuid"
 	"k8s.io/streaming/pkg/httpstream/wsstream"
 
 	k8stransport "k8s.io/client-go/transport"
@@ -93,9 +94,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // k8sSessionMeta builds the self-describing recording metadata from the GAT
 // claims carried on the connection. Every field is optional, so a connection
-// without claims still yields usable (conn-id-only) metadata.
+// without claims still yields usable metadata.
+//
+// conn_id is a fresh gateway-generated per-session id, not the client-supplied
+// X-Connection-Id (conn.GetID()): the sink keys its spool file and its
+// (conn_id, seq) dedup contract on this value, so it must be unique per recorded
+// session and safe to use as a filename. A client-controlled value would allow
+// path traversal and cross-session spool collisions.
 func k8sSessionMeta(conn *connect.ProxyConn) recording.SessionMeta {
-	meta := recording.SessionMeta{ConnID: conn.GetID()}
+	meta := recording.SessionMeta{ConnID: uuid.NewString()}
 
 	claims := conn.GATClaims()
 	if claims == nil {

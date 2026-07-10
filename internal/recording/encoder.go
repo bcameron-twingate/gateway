@@ -71,9 +71,12 @@ func (e *Encoder) Start(startedAt time.Time) Record {
 
 // Chunks splits a flush's accumulated event lines into bounded recording_chunk
 // records. header is the raw asciicast header JSON ("" if not yet written); it
-// is attached to the first chunk only (seq 1). When markLastFinal is true the
-// last chunk produced across the whole session is flagged final; callers pass
-// the recorder's isFinal flag so the terminal flush marks its last chunk.
+// is attached to the seq 1 chunk only (L1) and never to a later chunk, even if a
+// caller supplies it late. When markLastFinal is true the last chunk produced by
+// this flush is flagged final. Final is advisory: a session's terminal flush may
+// carry no events (the periodic/threshold flush already drained the buffer), so
+// no chunk is guaranteed to be flagged final. Consumers must treat the
+// session_end record (type == "session_end") as the authoritative terminator.
 func (e *Encoder) Chunks(header string, lines []string, markLastFinal bool) []Record {
 	payloads := splitChunks(lines, e.maxChunkBytes)
 
@@ -98,7 +101,9 @@ func (e *Encoder) Chunks(header string, lines []string, markLastFinal bool) []Re
 			Encoding:      encodingUTF8,
 		}
 
-		if !e.headerEmitted && header != "" {
+		// The asciicast header rides on seq 1 only (L1). Enforced here rather than
+		// trusted from the caller: a header supplied on a later flush is dropped.
+		if !e.headerEmitted && header != "" && chunk.Seq == 1 {
 			chunk.Header = json.RawMessage(header)
 			e.headerEmitted = true
 		}

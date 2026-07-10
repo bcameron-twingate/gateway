@@ -93,8 +93,13 @@ func (c *SSHChannelPair) recorderOptions() []sessionrecorder.RecorderOption {
 		return nil
 	}
 
+	// Key the recording on the per-channel id, not the connection id: a single SSH
+	// connection can multiplex concurrent channels (e.g. ControlMaster), and the
+	// sink keys its spool and dedup contract on conn_id, so each recorded session
+	// needs a distinct, gateway-generated id (the channel UUID). Sharing the
+	// connection id would interleave siblings into one spool and truncate them.
 	meta := recording.SessionMeta{
-		ConnID:    c.sshChannelCtx.id,
+		ConnID:    c.sshChannelCtx.channelID,
 		ShellUser: c.sshUsername,
 	}
 

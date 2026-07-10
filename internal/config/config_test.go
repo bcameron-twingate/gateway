@@ -636,6 +636,71 @@ func TestRecordingConfig_ValidateSink(t *testing.T) {
 			wantErr:     true,
 			errContains: "maxLines",
 		},
+		{
+			name: "plain http url is rejected",
+			mutate: func(c *RecordingConfig) {
+				s := validSink()
+				s.HTTP.URL = "http://sink.internal/ingest"
+				c.Sink = s
+			},
+			setToken:    true,
+			wantErr:     true,
+			errContains: "https",
+		},
+		{
+			name: "plain http to loopback is allowed for dev",
+			mutate: func(c *RecordingConfig) {
+				s := validSink()
+				s.HTTP.URL = "http://127.0.0.1:8080/ingest"
+				c.Sink = s
+			},
+			setToken: true,
+			wantErr:  false,
+		},
+		{
+			name: "unparseable url fails loud",
+			mutate: func(c *RecordingConfig) {
+				s := validSink()
+				s.HTTP.URL = "://not a url"
+				c.Sink = s
+			},
+			setToken:    true,
+			wantErr:     true,
+			errContains: "url",
+		},
+		{
+			name: "negative retry initial interval",
+			mutate: func(c *RecordingConfig) {
+				s := validSink()
+				s.Retry.InitialInterval = -1
+				c.Sink = s
+			},
+			setToken:    true,
+			wantErr:     true,
+			errContains: "initialInterval",
+		},
+		{
+			name: "negative heartbeat interval",
+			mutate: func(c *RecordingConfig) {
+				s := validSink()
+				s.HeartbeatInterval = -1
+				c.Sink = s
+			},
+			setToken:    true,
+			wantErr:     true,
+			errContains: "heartbeatInterval",
+		},
+		{
+			name: "negative max spool bytes",
+			mutate: func(c *RecordingConfig) {
+				s := validSink()
+				s.MaxSpoolBytes = -1
+				c.Sink = s
+			},
+			setToken:    true,
+			wantErr:     true,
+			errContains: "maxSpoolBytes",
+		},
 	}
 
 	for _, tt := range tests {

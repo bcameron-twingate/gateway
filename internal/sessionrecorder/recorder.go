@@ -266,16 +266,26 @@ func (r *asciicastRecorder) flushLoop() {
 
 func (r *asciicastRecorder) flush(isFinal bool) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 
 	// Always flush final logs. Otherwise, flush if there is a header and some events.
 	shouldFlush := isFinal || (len(r.recordedLines) > 0 && r.header != "")
 	if !shouldFlush {
+		r.mu.Unlock()
+
 		return
 	}
 
 	r.flushCount++
-	r.emitter.emit(r.header, r.recordedLines, isFinal, r.flushCount)
+	header := r.header
+	seq := r.flushCount
+	// Hand the accumulated events off to the emitter and start a fresh buffer, so
+	// the (potentially slow, fsyncing) emit runs without the recorder lock and
+	// cannot stall the interactive storeEvent path. flush is only ever called by
+	// the single flush goroutine (and by Stop after that goroutine has exited), so
+	// emit stays serialized and the stateful envelope encoder is never raced.
+	lines := r.recordedLines
+	r.recordedLines = make([]string, 0)
+	r.mu.Unlock()
 
-	r.recordedLines = r.recordedLines[:0]
+	r.emitter.emit(header, lines, isFinal, seq)
 }

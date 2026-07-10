@@ -6,6 +6,8 @@ package recordingsink
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -252,4 +254,116 @@ func TestSink_DisabledWhenDestinationNil(t *testing.T) {
 	// whether to build one. This guards that NewSink validates its inputs.
 	_, err := NewSink(testConfig(t.TempDir()), nil, zap.NewNop(), nil)
 	require.Error(t, err)
+}
+
+func TestConfig_WithDefaultsClampsRetryMax(t *testing.T) {
+	// RetryMax below RetryInitial is clamped up to RetryInitial (never below its
+	// floor); an unset RetryMax takes the default.
+	c := Config{RetryInitial: 20 * time.Second, RetryMax: 5 * time.Second}
+	c.withDefaults()
+	assert.Equal(t, 20*time.Second, c.RetryMax)
+
+	c2 := Config{}
+	c2.withDefaults()
+	assert.Equal(t, defaultRetryMax, c2.RetryMax)
+}
+
+func TestSink_RejectsUnsafeConnID(t *testing.T) {
+	s, err := NewSink(testConfig(t.TempDir()), &mockDest{}, zap.NewNop(), nil)
+	require.NoError(t, err)
+
+	defer func() { _ = s.Close(context.Background()) }()
+
+	err = s.Enqueue("../../etc/evil", &recording.SessionStart{
+		SchemaVersion: recording.SchemaVersion, Type: recording.TypeSessionStart,
+	})
+	require.ErrorIs(t, err, ErrInvalidConnID)
+
+	// Nothing must be written outside (or inside) the spool dir for a bad id.
+	assert.Equal(t, 0, countSpools(t, s.cfg.SpoolDir))
+}
+
+func TestSink_SpoolCeilingDropsWhenFull(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testConfig(dir)
+	cfg.MaxSpoolBytes = 300
+
+	// A permanently-failing destination means nothing drains, so the spool only
+	// grows and must eventually hit the ceiling.
+	s, err := NewSink(cfg, &mockDest{err: assert.AnError}, zap.NewNop(), nil)
+	require.NoError(t, err)
+
+	defer func() { _ = s.Close(context.Background()) }()
+
+	var sawFull bool
+
+	for i := 1; i <= 100; i++ {
+		if err := s.Enqueue("conn-1", chunk(i, false)); errors.Is(err, ErrSpoolFull) {
+			sawFull = true
+
+			break
+		}
+	}
+
+	require.True(t, sawFull, "spool ceiling should refuse records once full")
+}
+
+func TestSink_RecoverCleansOrphanCursors(t *testing.T) {
+	dir := t.TempDir()
+
+	// Cursor files with no matching .spool (a crash mid-remove, or mid-rename).
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "orphan"+cursorExt), []byte("10"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "orphan"+cursorExt+".tmp"), []byte("10"), 0o600))
+
+	s, err := NewSink(testConfig(dir), &mockDest{}, zap.NewNop(), nil)
+	require.NoError(t, err)
+	require.NoError(t, s.Recover())
+	require.NoError(t, s.Close(context.Background()))
+
+	assert.NoFileExists(t, filepath.Join(dir, "orphan"+cursorExt))
+	assert.NoFileExists(t, filepath.Join(dir, "orphan"+cursorExt+".tmp"))
+}
+
+// blockingDest blocks in Deliver until its context is cancelled, so a test can
+// assert that Close cancels an in-flight delivery promptly.
+type blockingDest struct {
+	started chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingDest) Deliver(ctx context.Context, _ string, _ [][]byte) error {
+	b.once.Do(func() { close(b.started) })
+	<-ctx.Done()
+
+	return ctx.Err()
+}
+
+func TestSink_CloseCancelsInFlightDelivery(t *testing.T) {
+	dir := t.TempDir()
+	dest := &blockingDest{started: make(chan struct{})}
+
+	s, err := NewSink(testConfig(dir), dest, zap.NewNop(), nil)
+	require.NoError(t, err)
+
+	require.NoError(t, s.Enqueue("conn-1", chunk(1, false)))
+
+	select {
+	case <-dest.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("delivery never started")
+	}
+
+	closeDone := make(chan struct{})
+
+	go func() {
+		_ = s.Close(context.Background())
+
+		close(closeDone)
+	}()
+
+	select {
+	case <-closeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close did not cancel the in-flight delivery promptly")
+	}
 }

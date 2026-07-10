@@ -367,6 +367,25 @@ func TestEncoder_HeaderRidesFirstNonEmptyChunk(t *testing.T) {
 	assert.JSONEq(t, header, string(chunk.Header))
 }
 
+func TestEncoder_HeaderDroppedIfSuppliedAfterSeqOne(t *testing.T) {
+	t.Parallel()
+
+	enc := NewEncoder(SessionMeta{ConnID: "c"}, 1024)
+
+	// The first chunk-producing flush carries no header yet (seq 1).
+	first := enc.Chunks("", []string{`[0.1,"o","a"]`}, false)
+	require.Len(t, first, 1)
+	assert.Equal(t, 1, first[0].(*Chunk).Seq)
+	assert.Nil(t, first[0].(*Chunk).Header)
+
+	// A header supplied only on a later flush (seq 2) is dropped: the header rides
+	// seq 1 only (L1), enforced by the encoder rather than trusted from the caller.
+	second := enc.Chunks(`{"version":2}`, []string{`[0.2,"o","b"]`}, false)
+	require.Len(t, second, 1)
+	assert.Equal(t, 2, second[0].(*Chunk).Seq)
+	assert.Nil(t, second[0].(*Chunk).Header, "header must not attach after seq 1")
+}
+
 func TestNewEncoder_DefaultsMaxChunkBytes(t *testing.T) {
 	t.Parallel()
 

@@ -46,6 +46,7 @@ func newRecordingSink(cfg *gatewayconfig.RecordingConfig, registry *prometheus.R
 		RetryInitial:      sinkCfg.Retry.InitialInterval,
 		RetryMax:          sinkCfg.Retry.MaxInterval,
 		HeartbeatInterval: sinkCfg.HeartbeatInterval,
+		MaxSpoolBytes:     sinkCfg.MaxSpoolBytes,
 	}, dest, logger, sinkMetrics)
 	if err != nil {
 		return nil, fmt.Errorf("create recording sink: %w", err)

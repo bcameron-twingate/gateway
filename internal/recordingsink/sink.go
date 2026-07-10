@@ -29,6 +29,12 @@ var (
 	ErrNoSpoolDir = errors.New("recording sink: spool directory is required")
 	// ErrClosed is returned by Enqueue after the sink has been closed.
 	ErrClosed = errors.New("recording sink: closed")
+	// ErrInvalidConnID is returned when a session id is unsafe to use as a spool
+	// filename (see validateSpoolID).
+	ErrInvalidConnID = errors.New("recording sink: invalid session id")
+	// ErrSpoolFull is returned by Enqueue when the spool is at its configured byte
+	// ceiling and the record cannot be durably accepted.
+	ErrSpoolFull = errors.New("recording sink: spool at capacity")
 )
 
 // Delivery-tuning defaults, applied when the corresponding Config field is zero.
@@ -54,6 +60,11 @@ type Config struct {
 	RetryMax time.Duration
 	// HeartbeatInterval, when > 0, logs a periodic liveness/counter line (L16).
 	HeartbeatInterval time.Duration
+	// MaxSpoolBytes caps the total bytes held across all per-session spools. Zero
+	// (the default) means unbounded. When a non-zero ceiling is reached Enqueue
+	// refuses further records (loudly, with a metric) rather than filling the disk;
+	// the affected sessions become incomplete but the gateway stays healthy.
+	MaxSpoolBytes int64
 }
 
 func (c *Config) withDefaults() {
@@ -69,7 +80,9 @@ func (c *Config) withDefaults() {
 		c.RetryInitial = defaultRetryInitial
 	}
 
-	if c.RetryMax < c.RetryInitial {
+	// RetryMax defaults when unset, then is clamped up to at least RetryInitial so
+	// the backoff ceiling is never below its floor.
+	if c.RetryMax <= 0 {
 		c.RetryMax = defaultRetryMax
 	}
 
@@ -81,12 +94,12 @@ func (c *Config) withDefaults() {
 // session is one recorded session's in-memory delivery state. The durable state
 // lives in the spool; this tracks worker signaling and completion.
 type session struct {
-	connID        string
-	spool         *spool
-	signal        chan struct{}
-	sealed        atomic.Bool // no more records will be appended
-	sawSessionEnd atomic.Bool // a session_end record was observed
-	done          chan struct{}
+	connID          string
+	spool           *spool
+	signal          chan struct{}
+	sealed          atomic.Bool // no more records will be appended
+	sawSessionEnd   atomic.Bool // a session_end record was observed
+	spoolFullLogged atomic.Bool // a spool-full drop has been logged for this session
 }
 
 func newSession(connID string, sp *spool) *session {
@@ -94,7 +107,6 @@ func newSession(connID string, sp *spool) *session {
 		connID: connID,
 		spool:  sp,
 		signal: make(chan struct{}, 1),
-		done:   make(chan struct{}),
 	}
 }
 
@@ -106,15 +118,23 @@ type Sink struct {
 	logger  *zap.Logger
 	metrics *Metrics
 
-	// done is closed by Close to stop all delivery workers. In-flight destination
-	// calls are bounded by the destination's own timeout rather than cancelled.
-	done     chan struct{}
+	// done is closed by Close to stop all delivery workers. ctx is cancelled at the
+	// same time so an in-flight destination call is cancelled promptly rather than
+	// running until its own timeout (honoring the Destination ctx contract).
+	done chan struct{}
+	//nolint:containedctx // sink-lifetime context; cancelled in Close to abort an in-flight delivery
+	ctx      context.Context
+	cancel   context.CancelFunc
 	stopOnce sync.Once
 	wg       sync.WaitGroup
 
 	mu       sync.Mutex
 	sessions map[string]*session
 	closed   bool
+
+	// spooledBytes tracks the total bytes currently held across all spools, for
+	// the MaxSpoolBytes ceiling and the spool-bytes gauge.
+	spooledBytes atomic.Int64
 }
 
 // NewSink creates a sink that spools to cfg.SpoolDir and delivers to dest. It
@@ -133,7 +153,15 @@ func NewSink(cfg Config, dest Destination, logger *zap.Logger, metrics *Metrics)
 		return nil, fmt.Errorf("create spool dir: %w", err)
 	}
 
+	// MkdirAll only applies the mode to directories it creates; tighten a
+	// pre-existing spool dir so recording filenames/sizes are never world-listable.
+	if err := os.Chmod(cfg.SpoolDir, 0o700); err != nil { //nolint:gosec // 0700 is correct for a directory; it restricts listing to the owner
+		return nil, fmt.Errorf("restrict spool dir permissions: %w", err)
+	}
+
 	cfg.withDefaults()
+
+	ctx, cancel := context.WithCancel(context.Background())
 
 	s := &Sink{
 		cfg:      cfg,
@@ -141,6 +169,8 @@ func NewSink(cfg Config, dest Destination, logger *zap.Logger, metrics *Metrics)
 		logger:   logger,
 		metrics:  metrics,
 		done:     make(chan struct{}),
+		ctx:      ctx,
+		cancel:   cancel,
 		sessions: make(map[string]*session),
 	}
 
@@ -164,10 +194,28 @@ func (s *Sink) Enqueue(connID string, rec recording.Record) error {
 		return err
 	}
 
+	// Bound total spool growth: a persistently unreachable destination must not
+	// fill the disk. On breach we refuse the record loudly (once per session) and
+	// with a metric, leaving the gateway healthy at the cost of an incomplete
+	// recording for the affected session.
+	lineLen := int64(len(line)) + 1 // +1 for the newline append adds
+	if s.cfg.MaxSpoolBytes > 0 && s.spooledBytes.Load()+lineLen > s.cfg.MaxSpoolBytes {
+		s.metrics.recordDropped()
+
+		if !sess.spoolFullLogged.Swap(true) {
+			s.logger.Error("recording spool at capacity; dropping records for this session",
+				zap.String("conn_id", connID),
+				zap.Int64("max_spool_bytes", s.cfg.MaxSpoolBytes))
+		}
+
+		return fmt.Errorf("%w: %d bytes", ErrSpoolFull, s.cfg.MaxSpoolBytes)
+	}
+
 	if err := sess.spool.append(line); err != nil {
 		return err
 	}
 
+	s.metrics.setSpoolBytes(s.spooledBytes.Add(lineLen))
 	s.metrics.recordSpooled()
 
 	if rec.RecordType() == recording.TypeSessionEnd {
@@ -204,6 +252,8 @@ func (s *Sink) Recover() error {
 			zap.Int("count", recovered))
 	}
 
+	s.cleanupOrphanCursors()
+
 	return nil
 }
 
@@ -221,7 +271,10 @@ func (s *Sink) Close(ctx context.Context) error {
 	s.closed = true
 	s.mu.Unlock()
 
-	s.stopOnce.Do(func() { close(s.done) })
+	s.stopOnce.Do(func() {
+		close(s.done)
+		s.cancel() // cancel any in-flight destination call promptly
+	})
 
 	// Not part of s.wg: this waiter observes s.wg and must not be counted by it.
 	waited := make(chan struct{})
@@ -249,6 +302,34 @@ func (s *Sink) Close(ctx context.Context) error {
 	s.mu.Unlock()
 
 	return nil
+}
+
+// cleanupOrphanCursors removes cursor and cursor-temp files with no matching
+// .spool. A crash between removing a spool's data file and its cursor, or during
+// a cursor rename, can otherwise leave these behind to accumulate forever.
+func (s *Sink) cleanupOrphanCursors() {
+	patterns := []string{"*" + cursorExt, "*" + cursorExt + ".tmp"}
+
+	for _, pattern := range patterns {
+		matches, err := filepath.Glob(filepath.Join(s.cfg.SpoolDir, pattern))
+		if err != nil {
+			continue
+		}
+
+		for _, path := range matches {
+			base := filepath.Base(path)
+			connID := strings.TrimSuffix(strings.TrimSuffix(base, ".tmp"), cursorExt)
+
+			if _, err := os.Stat(filepath.Join(s.cfg.SpoolDir, connID+spoolExt)); err == nil {
+				continue // a live/recovered spool still owns this cursor
+			}
+
+			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+				s.logger.Warn("remove orphan recording cursor file",
+					zap.String("path", path), zap.Error(err))
+			}
+		}
+	}
 }
 
 // stopping reports whether Close has been called.
@@ -291,6 +372,10 @@ func (s *Sink) openSession(connID string) (*session, error) {
 // readopt re-adopts an orphan spool for connID. It reports whether a worker was
 // started (false when the sink is closed or the session is already live).
 func (s *Sink) readopt(connID, path string) bool {
+	// Scan the (potentially large) spool tail before taking the lock so recovery
+	// of a big leftover spool does not block all Enqueue calls.
+	endsWithSessionEnd := spoolEndsWithSessionEnd(path)
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -312,8 +397,9 @@ func (s *Sink) readopt(connID, path string) bool {
 
 	sess := newSession(connID, sp)
 	sess.sealed.Store(true)
-	sess.sawSessionEnd.Store(spoolEndsWithSessionEnd(path))
+	sess.sawSessionEnd.Store(endsWithSessionEnd)
 	s.sessions[connID] = sess
+	s.metrics.setSpoolBytes(s.spooledBytes.Add(sp.size()))
 	s.metrics.sessionOpened()
 	s.startWorker(sess)
 
@@ -338,6 +424,11 @@ func (s *Sink) startWorker(sess *session) {
 // is fully delivered (then it removes the spool) or the sink shuts down (then it
 // returns, leaving the spool durable for the next process to re-adopt).
 func (s *Sink) worker(sess *session) {
+	// ioBackoff grows on repeated local spool read/ack errors (e.g. a failing
+	// disk) so a persistent error does not spin and flood the log. It resets on
+	// any successful iteration.
+	ioBackoff := s.cfg.RetryInitial
+
 	for {
 		if s.stopping() {
 			return
@@ -346,11 +437,14 @@ func (s *Sink) worker(sess *session) {
 		lines, end, err := sess.spool.readBatch(s.cfg.BatchMaxLines, s.cfg.BatchMaxBytes)
 		if err != nil {
 			s.logger.Error("read recording spool batch",
-				zap.String("conn_id", sess.connID), zap.Error(err))
+				zap.String("conn_id", sess.connID),
+				zap.Duration("backoff", ioBackoff), zap.Error(err))
 
-			if !s.sleep(s.cfg.RetryInitial) {
+			if !s.sleep(ioBackoff) {
 				return
 			}
+
+			ioBackoff = min(ioBackoff*2, s.cfg.RetryMax)
 
 			continue
 		}
@@ -375,15 +469,19 @@ func (s *Sink) worker(sess *session) {
 
 		if err := sess.spool.ack(end); err != nil {
 			s.logger.Error("persist recording spool cursor",
-				zap.String("conn_id", sess.connID), zap.Error(err))
+				zap.String("conn_id", sess.connID),
+				zap.Duration("backoff", ioBackoff), zap.Error(err))
 
-			if !s.sleep(s.cfg.RetryInitial) {
+			if !s.sleep(ioBackoff) {
 				return
 			}
+
+			ioBackoff = min(ioBackoff*2, s.cfg.RetryMax)
 
 			continue
 		}
 
+		ioBackoff = s.cfg.RetryInitial
 		s.metrics.recordsDelivered(len(lines))
 	}
 }
@@ -399,7 +497,7 @@ func (s *Sink) deliver(sess *session, lines [][]byte) bool {
 			return false
 		}
 
-		err := s.dest.Deliver(context.Background(), sess.connID, lines)
+		err := s.dest.Deliver(s.ctx, sess.connID, lines)
 		if err == nil {
 			return true
 		}
@@ -427,17 +525,21 @@ func (s *Sink) finish(sess *session) {
 			zap.String("conn_id", sess.connID))
 	}
 
+	size := sess.spool.size()
+
+	// Forget the session before destroying its spool, so no concurrent
+	// openSession can hand a caller a session whose spool is being removed.
+	s.mu.Lock()
+	delete(s.sessions, sess.connID)
+	s.mu.Unlock()
+
 	if err := sess.spool.remove(); err != nil {
 		s.logger.Error("remove completed recording spool",
 			zap.String("conn_id", sess.connID), zap.Error(err))
 	}
 
-	s.mu.Lock()
-	delete(s.sessions, sess.connID)
-	s.mu.Unlock()
-
+	s.metrics.setSpoolBytes(s.spooledBytes.Add(-size))
 	s.metrics.sessionCompleted()
-	close(sess.done)
 }
 
 // sleep waits for d unless the sink shuts down first. It reports whether the
