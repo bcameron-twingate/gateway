@@ -23,6 +23,8 @@ var (
 	ErrDuplicateUpstream = errors.New("duplicate upstream name")
 	ErrInvalidSSHKeyType = errors.New("invalid SSH key type")
 	ErrNegativeTTL       = errors.New("TTL must be non-negative")
+
+	ErrIncompleteAutoLeafCA = errors.New("autoLeaf caCertFile and caKeyFile must both be set or both omitted")
 )
 
 const (
@@ -31,6 +33,7 @@ const (
 	defaultMetricsPort                = 9090
 	defaultAuditLogFlushInterval      = time.Minute * 10
 	defaultAuditLogFlushSizeThreshold = 1_000_000 // 1MB in bytes
+	defaultAutoLeafTTL                = 90 * 24 * time.Hour
 )
 
 type Config struct {
@@ -61,6 +64,39 @@ type AuditLogConfig struct {
 type TLSConfig struct {
 	CertificateFile string `yaml:"certificateFile"`
 	PrivateKeyFile  string `yaml:"privateKeyFile"`
+
+	// AutoManage is an opt-in section for TLS leaf validation and auto-provisioning.
+	// A nil value preserves stock behavior: the static certificateFile/privateKeyFile
+	// pair is served with fsnotify hot-reload and no additional validation.
+	AutoManage *TLSAutoManageConfig `yaml:"autoManage,omitempty"`
+}
+
+// TLSAutoManageConfig enables loud startup validation of the served leaf and,
+// optionally, automatic leaf minting. Its mere presence turns on validation.
+type TLSAutoManageConfig struct {
+	// SANs are the resource addresses/hostnames the served leaf must cover. When
+	// AutoLeaf is enabled they are minted into the leaf; otherwise they are
+	// cross-checked against the static certificate and any missing entry is logged
+	// as a warning at startup.
+	SANs []string `yaml:"sans,omitempty"`
+
+	// AutoLeaf, when enabled, has the gateway mint and refresh its own multi-SAN
+	// leaf instead of serving a static certificate file.
+	AutoLeaf *TLSAutoLeafConfig `yaml:"autoLeaf,omitempty"`
+}
+
+// TLSAutoLeafConfig configures opt-in automatic leaf-certificate minting.
+type TLSAutoLeafConfig struct {
+	Enabled bool `yaml:"enabled"`
+
+	// CACertFile and CAKeyFile point at an X.509 CA used to sign the minted leaf.
+	// Both or neither must be set; when neither is set the gateway self-signs the
+	// leaf (waterfall behavior).
+	CACertFile string `yaml:"caCertFile,omitempty"`
+	CAKeyFile  string `yaml:"caKeyFile,omitempty"`
+
+	// TTL is the validity period of each minted leaf. Defaults to defaultAutoLeafTTL.
+	TTL time.Duration `yaml:"ttl,omitempty"`
 }
 
 type KubernetesConfig struct {
@@ -295,15 +331,69 @@ func (c *Config) Validate() error {
 }
 
 func (t *TLSConfig) Validate() error {
-	if t.CertificateFile == "" {
-		return fmt.Errorf("%w: certificateFile", ErrRequired)
+	// When auto-leaf is enabled the gateway mints its own leaf, so a static
+	// certificate/key pair is not required.
+	if !t.autoLeafEnabled() {
+		if t.CertificateFile == "" {
+			return fmt.Errorf("%w: certificateFile", ErrRequired)
+		}
+
+		if t.PrivateKeyFile == "" {
+			return fmt.Errorf("%w: privateKeyFile", ErrRequired)
+		}
 	}
 
-	if t.PrivateKeyFile == "" {
-		return fmt.Errorf("%w: privateKeyFile", ErrRequired)
+	if t.AutoManage != nil {
+		if err := t.AutoManage.Validate(); err != nil {
+			return fmt.Errorf("autoManage: %w", err)
+		}
 	}
 
 	return nil
+}
+
+// autoLeafEnabled reports whether opt-in auto-leaf minting is turned on.
+func (t *TLSConfig) autoLeafEnabled() bool {
+	return t.AutoManage != nil && t.AutoManage.AutoLeaf != nil && t.AutoManage.AutoLeaf.Enabled
+}
+
+func (a *TLSAutoManageConfig) Validate() error {
+	if a.AutoLeaf != nil {
+		if err := a.AutoLeaf.Validate(); err != nil {
+			return fmt.Errorf("autoLeaf: %w", err)
+		}
+	}
+
+	// A minted leaf with no SANs is useless, so require at least one when auto-leaf
+	// is enabled. In the validation-only case an empty list simply disables the
+	// cross-check.
+	if a.AutoLeaf != nil && a.AutoLeaf.Enabled && len(a.SANs) == 0 {
+		return fmt.Errorf("%w: sans (at least one required when autoLeaf is enabled)", ErrRequired)
+	}
+
+	return nil
+}
+
+func (a *TLSAutoLeafConfig) Validate() error {
+	// caCertFile and caKeyFile are both-or-neither: an incomplete pair cannot sign.
+	if (a.CACertFile == "") != (a.CAKeyFile == "") {
+		return ErrIncompleteAutoLeafCA
+	}
+
+	if a.TTL < 0 {
+		return ErrNegativeTTL
+	}
+
+	return nil
+}
+
+// GetTTL returns the configured leaf TTL, defaulting to defaultAutoLeafTTL when unset.
+func (a *TLSAutoLeafConfig) GetTTL() time.Duration {
+	if a.TTL > 0 {
+		return a.TTL
+	}
+
+	return defaultAutoLeafTTL
 }
 
 func (k *KubernetesConfig) Validate() error {

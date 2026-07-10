@@ -131,10 +131,10 @@ func createTestListenerWithChannels(t *testing.T) *testListenerFixtures {
 
 	// Create listener with minimal config (we'll override the factory)
 	listener := &Listener{
-		channels:     channels,
-		logger:       logger,
-		metrics:      CreateProxyConnMetrics(registry),
-		certReloader: certReloader,
+		channels:   channels,
+		logger:     logger,
+		metrics:    CreateProxyConnMetrics(registry),
+		certSource: certReloader,
 	}
 
 	return &testListenerFixtures{
@@ -339,10 +339,10 @@ func TestListener_UnsupportedResourceType(t *testing.T) {
 	certReloader := NewCertReloader("../../test/data/proxy/tls.crt", "../../test/data/proxy/tls.key", logger)
 
 	listener := &Listener{
-		channels:     channels,
-		logger:       logger,
-		metrics:      CreateProxyConnMetrics(registry),
-		certReloader: certReloader,
+		channels:   channels,
+		logger:     logger,
+		metrics:    CreateProxyConnMetrics(registry),
+		certSource: certReloader,
 	}
 
 	sshClaims := createClaims(t, token.ResourceTypeSSH)
@@ -396,10 +396,10 @@ func TestListener_Serve_GracefulShutdown(t *testing.T) {
 	kubernetesClaims := createClaims(t, token.ResourceTypeKubernetes)
 
 	listener := &Listener{
-		channels:     channels,
-		logger:       logger,
-		metrics:      CreateProxyConnMetrics(prometheus.NewRegistry()),
-		certReloader: NewCertReloader("../../test/data/proxy/tls.crt", "../../test/data/proxy/tls.key", logger),
+		channels:   channels,
+		logger:     logger,
+		metrics:    CreateProxyConnMetrics(prometheus.NewRegistry()),
+		certSource: NewCertReloader("../../test/data/proxy/tls.crt", "../../test/data/proxy/tls.key", logger),
 	}
 
 	listener.proxyConnFactory = func(conn net.Conn, _ *tls.Config, _ Validator, _ *zap.Logger) Conn {

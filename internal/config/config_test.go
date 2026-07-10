@@ -407,6 +407,78 @@ func TestTLSConfig_Validate(t *testing.T) {
 			wantErr:     true,
 			errContains: "privateKeyFile",
 		},
+		{
+			name: "autoManage validation-only with static cert",
+			tls: TLSConfig{
+				CertificateFile: "tls.crt",
+				PrivateKeyFile:  "tls.key",
+				AutoManage:      &TLSAutoManageConfig{SANs: []string{"10.0.0.1"}},
+			},
+			wantErr: false,
+		},
+		{
+			name: "autoLeaf enabled makes static cert optional",
+			tls: TLSConfig{
+				AutoManage: &TLSAutoManageConfig{
+					SANs:     []string{"10.0.0.1"},
+					AutoLeaf: &TLSAutoLeafConfig{Enabled: true},
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "autoLeaf enabled with self-signed and no CA files",
+			tls: TLSConfig{
+				AutoManage: &TLSAutoManageConfig{
+					SANs:     []string{"host.internal"},
+					AutoLeaf: &TLSAutoLeafConfig{Enabled: true, TTL: time.Hour},
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "autoLeaf enabled requires at least one SAN",
+			tls: TLSConfig{
+				AutoManage: &TLSAutoManageConfig{
+					AutoLeaf: &TLSAutoLeafConfig{Enabled: true},
+				},
+			},
+			wantErr:     true,
+			errContains: "sans",
+		},
+		{
+			name: "autoLeaf CA files must be both-or-neither",
+			tls: TLSConfig{
+				AutoManage: &TLSAutoManageConfig{
+					SANs:     []string{"10.0.0.1"},
+					AutoLeaf: &TLSAutoLeafConfig{Enabled: true, CACertFile: "ca.crt"},
+				},
+			},
+			wantErr:     true,
+			errContains: "caCertFile and caKeyFile",
+		},
+		{
+			name: "autoLeaf negative TTL is rejected",
+			tls: TLSConfig{
+				AutoManage: &TLSAutoManageConfig{
+					SANs:     []string{"10.0.0.1"},
+					AutoLeaf: &TLSAutoLeafConfig{Enabled: true, TTL: -time.Hour},
+				},
+			},
+			wantErr:     true,
+			errContains: "TTL",
+		},
+		{
+			name: "autoLeaf disabled still requires static cert",
+			tls: TLSConfig{
+				AutoManage: &TLSAutoManageConfig{
+					SANs:     []string{"10.0.0.1"},
+					AutoLeaf: &TLSAutoLeafConfig{Enabled: false},
+				},
+			},
+			wantErr:     true,
+			errContains: "certificateFile",
+		},
 	}
 
 	for _, tt := range tests {
@@ -420,6 +492,18 @@ func TestTLSConfig_Validate(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTLSAutoLeafConfig_GetTTL(t *testing.T) {
+	t.Run("returns configured TTL when set", func(t *testing.T) {
+		cfg := TLSAutoLeafConfig{TTL: 12 * time.Hour}
+		assert.Equal(t, 12*time.Hour, cfg.GetTTL())
+	})
+
+	t.Run("falls back to default when unset", func(t *testing.T) {
+		cfg := TLSAutoLeafConfig{}
+		assert.Equal(t, defaultAutoLeafTTL, cfg.GetTTL())
+	})
 }
 
 func TestKubernetesConfig_Validate(t *testing.T) {
