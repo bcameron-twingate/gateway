@@ -13,6 +13,7 @@ import (
 
 	"gateway/internal/config"
 	"gateway/internal/proxy"
+	"gateway/internal/reload"
 )
 
 var startCmd = &cobra.Command{
@@ -40,7 +41,10 @@ func start() error {
 func newProxy(logger *zap.Logger) (*proxy.Proxy, error) {
 	logger.Debug("Gateway start called", zap.Any("config", viper.AllSettings()))
 
-	cfg, err := config.Load(viper.GetString("config"))
+	configPath := viper.GetString("config")
+	dropinDir := viper.GetString("conf-dir")
+
+	cfg, err := config.LoadWithDropins(configPath, dropinDir)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load config %w", err)
 	}
@@ -58,6 +62,20 @@ func newProxy(logger *zap.Logger) (*proxy.Proxy, error) {
 		return nil, fmt.Errorf("failed to create proxy %w", err)
 	}
 
+	if viper.GetBool("enable-reload") {
+		reloader := reload.New(func() (*config.Config, error) {
+			return config.LoadWithDropins(configPath, dropinDir)
+		}, cfg, logger)
+
+		watchPaths := []string{configPath}
+		if dropinDir != "" {
+			watchPaths = append(watchPaths, dropinDir)
+		}
+
+		p.EnableReload(reloader, watchPaths...)
+		logger.Info("Config hot-reload enabled", zap.Bool("watch_conf_dir", dropinDir != ""))
+	}
+
 	return p, nil
 }
 
@@ -67,6 +85,8 @@ func init() { //nolint:gochecknoinits
 
 	flags := startCmd.Flags()
 	flags.String("config", "", "Path to the configuration file")
+	flags.String("conf-dir", "", "Path to a conf.d drop-in directory merged over the base config")
+	flags.Bool("enable-reload", false, "Reload configuration on SIGHUP or when the config file/drop-in directory changes")
 
 	flags.BoolP("debug", "d", false, "Run in debug mode")
 

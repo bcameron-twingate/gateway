@@ -25,6 +25,8 @@ type ProxyConnMetrics struct {
 
 	connectTotal    *prometheus.CounterVec
 	connectDuration *prometheus.HistogramVec
+
+	tlsHandshakeErrors prometheus.Counter
 }
 
 func CreateProxyConnMetrics(registry *prometheus.Registry) *ProxyConnMetrics {
@@ -57,14 +59,21 @@ func CreateProxyConnMetrics(registry *prometheus.Registry) *ProxyConnMetrics {
 		Buckets:   prometheus.DefBuckets,
 	}, []string{"code"})
 
-	registry.MustRegister(activeConn, connTotal, connDuration, connectTotal, connectDuration)
+	tlsHandshakeErrors := prometheus.NewCounter(prometheus.CounterOpts{
+		Namespace: metrics.Namespace,
+		Name:      "tls_handshake_errors_total",
+		Help:      "Total number of failed TLS handshakes on the connect listener",
+	})
+
+	registry.MustRegister(activeConn, connTotal, connDuration, connectTotal, connectDuration, tlsHandshakeErrors)
 
 	return &ProxyConnMetrics{
-		activeConn:      activeConn,
-		connTotal:       connTotal,
-		connDuration:    connDuration,
-		connectTotal:    connectTotal,
-		connectDuration: connectDuration,
+		activeConn:         activeConn,
+		connTotal:          connTotal,
+		connDuration:       connDuration,
+		connectTotal:       connectTotal,
+		connectDuration:    connectDuration,
+		tlsHandshakeErrors: tlsHandshakeErrors,
 	}
 }
 
@@ -94,4 +103,9 @@ func (t *ProxyConnMetricsTracker) RecordConnectMetrics(code int) {
 	codeStr := strconv.Itoa(code)
 	t.metrics.connectDuration.WithLabelValues(codeStr).Observe(time.Since(t.start).Seconds())
 	t.metrics.connectTotal.WithLabelValues(codeStr).Inc()
+}
+
+// RecordTLSHandshakeError records a failed TLS handshake on the connect listener.
+func (t *ProxyConnMetricsTracker) RecordTLSHandshakeError() {
+	t.metrics.tlsHandshakeErrors.Inc()
 }

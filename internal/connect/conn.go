@@ -120,6 +120,7 @@ func (p *ProxyConn) Authenticate() error {
 
 	if err := tlsConnectConn.Handshake(); err != nil {
 		p.Logger.Error("failed to perform TLS handshake", zap.Error(err))
+		p.tracker.RecordTLSHandshakeError()
 
 		return err
 	}
@@ -228,6 +229,7 @@ func (p *ProxyConn) UpgradeToTLS() error {
 	tlsConn := tls.Server(p.Conn, p.TLSConfig)
 	if err := tlsConn.Handshake(); err != nil {
 		p.Logger.Error("failed to upgrade TLS", zap.Error(err))
+		p.tracker.RecordTLSHandshakeError()
 
 		return err
 	}

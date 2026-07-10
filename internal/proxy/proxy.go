@@ -20,9 +20,11 @@ import (
 
 	gatewayconfig "gateway/internal/config"
 	"gateway/internal/connect"
+	"gateway/internal/health"
 	"gateway/internal/httpproxy"
 	"gateway/internal/kuberneteshandler"
 	"gateway/internal/metrics"
+	"gateway/internal/reload"
 	"gateway/internal/sessionrecorder"
 	"gateway/internal/sshhandler"
 	"gateway/internal/token"
@@ -39,6 +41,9 @@ type Proxy struct {
 	httpProxies   map[token.ResourceType]*httpproxy.Proxy
 	sshProxy      *sshhandler.SSHProxy
 	metricsServer *metrics.Server
+
+	reloader         *reload.Reloader
+	reloadWatchPaths []string
 
 	listener     net.Listener
 	shutdownOnce sync.Once
@@ -105,8 +110,25 @@ func NewProxy(config *gatewayconfig.Config, registry *prometheus.Registry, logge
 
 	sessionrecorder.RegisterRecordedSessionMetrics(metrics.Namespace, registry)
 
+	probe := newControlPlaneProbe(config, logger)
+	checker := newHealthChecker(config, probe)
+
+	metrics.RegisterGatewayMetrics(registry, metrics.GatewayMetricsOpts{
+		ControlPlaneConnected: func() float64 {
+			if probe.Healthy() {
+				return 1
+			}
+
+			return 0
+		},
+		CertificateExpiryUnix: func() float64 {
+			return health.CertificateExpiryUnix(config.TLS.CertificateFile)
+		},
+	})
+
 	metricsServer := metrics.NewServer(metrics.Config{
-		Registry: registry,
+		Registry:      registry,
+		ExtraHandlers: healthHandlers(checker),
 	})
 
 	return &Proxy{
@@ -118,6 +140,15 @@ func NewProxy(config *gatewayconfig.Config, registry *prometheus.Registry, logge
 		sshProxy:      sshProxy,
 		metricsServer: metricsServer,
 	}, nil
+}
+
+// EnableReload wires an opt-in configuration hot-reloader that runs for the
+// lifetime of Start. watchPaths are the config file and/or drop-in directory to
+// watch for changes (in addition to SIGHUP). With no reloader set, the gateway
+// keeps stock behavior (SIGHUP terminates the process).
+func (p *Proxy) EnableReload(reloader *reload.Reloader, watchPaths ...string) {
+	p.reloader = reloader
+	p.reloadWatchPaths = watchPaths
 }
 
 func (p *Proxy) Start() error {
@@ -224,6 +255,15 @@ func (p *Proxy) Start() error {
 
 		return err
 	})
+
+	if p.reloader != nil {
+		g.Go(func() error {
+			p.logger.Info("Starting config hot-reload watcher")
+			p.reloader.Run(gCtx, p.reloadWatchPaths...)
+
+			return nil
+		})
+	}
 
 	g.Go(func() error {
 		<-gCtx.Done()

@@ -1,0 +1,223 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Twingate/gateway/docs/config.schema.json",
+  "title": "Twingate Gateway configuration",
+  "description": "Schema for the Gateway config.yaml. Optional sections (kubernetes, ssh, webApp) are pointer-optional: omit a section entirely for stock behavior. At least one protocol section must be present.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["twingate"],
+  "properties": {
+    "twingate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["network"],
+      "properties": {
+        "network": {
+          "type": "string",
+          "description": "Twingate network ID (tenant slug)."
+        },
+        "host": {
+          "type": "string",
+          "description": "Twingate service domain. Defaults to twingate.com."
+        }
+      }
+    },
+    "port": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 65535,
+      "description": "Listen port for the connect proxy. Defaults to 8443."
+    },
+    "metricsPort": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 65535,
+      "description": "Port for the Prometheus /metrics endpoint and the /healthz and /readyz health endpoints. Defaults to 9090."
+    },
+    "auditLog": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "flushInterval": {
+          "type": "string",
+          "description": "Go duration string (for example \"10m\") between audit-log flushes."
+        },
+        "flushSizeThreshold": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Flush the audit log once buffered bytes exceed this threshold."
+        }
+      }
+    },
+    "tls": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["certificateFile", "privateKeyFile"],
+      "properties": {
+        "certificateFile": {
+          "type": "string",
+          "description": "Path to the PEM-encoded serving certificate."
+        },
+        "privateKeyFile": {
+          "type": "string",
+          "description": "Path to the PEM-encoded private key."
+        }
+      }
+    },
+    "kubernetes": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Kubernetes API proxy. Omit to disable.",
+      "properties": {
+        "upstreams": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name"],
+            "properties": {
+              "name": { "type": "string" },
+              "bearerToken": {
+                "type": "string",
+                "description": "Inline bearer token. Provide either bearerToken or bearerTokenFile."
+              },
+              "bearerTokenFile": {
+                "type": "string",
+                "description": "Path to a file containing the bearer token."
+              },
+              "caFile": {
+                "type": "string",
+                "description": "Path to the API server CA bundle."
+              }
+            }
+          }
+        }
+      }
+    },
+    "ssh": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "SSH proxy. Omit to disable.",
+      "required": ["gateway", "ca"],
+      "properties": {
+        "gateway": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["username"],
+          "properties": {
+            "username": {
+              "type": "string",
+              "description": "Username used for upstream SSH connections."
+            },
+            "key": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "type": {
+                  "type": "string",
+                  "description": "SSH key type. Defaults to ed25519.",
+                  "enum": [
+                    "ed25519",
+                    "ecdsa",
+                    "rsa",
+                    "ssh-ed25519",
+                    "ssh-rsa",
+                    "ecdsa-sha2-nistp256",
+                    "ecdsa-sha2-nistp384",
+                    "ecdsa-sha2-nistp521"
+                  ]
+                },
+                "bits": {
+                  "type": "integer",
+                  "description": "Key size (ECDSA: 256/384/521, RSA: 2048/3072/4096)."
+                }
+              }
+            },
+            "hostCertificate": { "$ref": "#/$defs/sshCertificate" },
+            "userCertificate": { "$ref": "#/$defs/sshCertificate" }
+          }
+        },
+        "ca": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "CA configuration. Set at most one of manual or vault; neither means an auto-generated CA.",
+          "properties": {
+            "manual": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["privateKeyFile"],
+              "properties": {
+                "privateKeyFile": {
+                  "type": "string",
+                  "description": "Path to the unencrypted CA private key (OpenSSH or PEM)."
+                }
+              }
+            },
+            "vault": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["address", "auth"],
+              "properties": {
+                "address": { "type": "string" },
+                "caBundleFile": { "type": "string" },
+                "namespace": { "type": "string" },
+                "mount": { "type": "string" },
+                "role": { "type": "string" },
+                "auth": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "At most one of token, appRole, gcp, or aws.",
+                  "properties": {
+                    "token": { "type": "string" },
+                    "appRole": { "type": "object" },
+                    "gcp": { "type": "object" },
+                    "aws": { "type": "object" }
+                  }
+                },
+                "gatewayHostCA": { "$ref": "#/$defs/vaultCertOverride" },
+                "gatewayUserCA": { "$ref": "#/$defs/vaultCertOverride" },
+                "upstreamHostCA": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": { "mount": { "type": "string" } }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "webApp": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "HTTP web app proxy. Omit to disable.",
+      "properties": {
+        "headers": {
+          "type": "object",
+          "additionalProperties": { "type": "string" },
+          "description": "Static response headers to inject."
+        }
+      }
+    }
+  },
+  "$defs": {
+    "sshCertificate": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "ttl": {
+          "type": "string",
+          "description": "Go duration string for the certificate TTL (non-negative)."
+        }
+      }
+    },
+    "vaultCertOverride": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mount": { "type": "string" },
+        "role": { "type": "string" }
+      }
+    }
+  }
+}

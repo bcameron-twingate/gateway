@@ -42,6 +42,7 @@ func TestProxyConnMetricsTracker(t *testing.T) {
 		"twingate_gateway_client_connection_duration_seconds": {
 			"code": "200",
 		},
+		"twingate_gateway_tls_handshake_errors_total": {},
 	}
 
 	assert.Equal(t, expectedLabels, labelsByMetric)
@@ -61,4 +62,18 @@ func TestProxyConnMetricsTracker(t *testing.T) {
 	require.NotNil(t, histogram)
 	assert.Equal(t, uint64(1), histogram.GetSampleCount())
 	assert.Positive(t, histogram.GetSampleSum())
+}
+
+func TestProxyConnMetrics_TLSHandshakeErrors(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	metrics := CreateProxyConnMetrics(reg)
+
+	tracker := NewProxyConnMetricsTracker(ConnCategoryProxy, metrics)
+
+	assert.InDelta(t, 0.0, promtestutil.ToFloat64(metrics.tlsHandshakeErrors), 0.0001)
+
+	tracker.RecordTLSHandshakeError()
+	tracker.RecordTLSHandshakeError()
+
+	assert.InDelta(t, 2.0, promtestutil.ToFloat64(metrics.tlsHandshakeErrors), 0.0001)
 }
