@@ -24,12 +24,21 @@ var startCmd = &cobra.Command{
 }
 
 func start() error {
-	logger, err := proxy.NewLogger(proxy.DefaultLoggerName, viper.GetBool("debug"))
+	cfg, err := loadConfig()
 	if err != nil {
 		return err
 	}
 
-	p, err := newProxy(logger)
+	// Build the logger from cfg.Logging so any configured sinks are wired before
+	// the proxy starts. A nil cfg.Logging reproduces stock stderr-only behavior.
+	logger, closeLogger, err := proxy.NewLogger(proxy.DefaultLoggerName, viper.GetBool("debug"), cfg.Logging)
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = closeLogger() }()
+
+	p, err := newProxyWithConfig(logger, cfg)
 	if err != nil {
 		return err
 	}
@@ -37,9 +46,7 @@ func start() error {
 	return p.Start()
 }
 
-func newProxy(logger *zap.Logger) (*proxy.Proxy, error) {
-	logger.Debug("Gateway start called", zap.Any("config", viper.AllSettings()))
-
+func loadConfig() (*config.Config, error) {
 	cfg, err := config.Load(viper.GetString("config"))
 	if err != nil {
 		return nil, fmt.Errorf("failed to load config %w", err)
@@ -48,6 +55,24 @@ func newProxy(logger *zap.Logger) (*proxy.Proxy, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf("failed to validate config %w", err)
 	}
+
+	return cfg, nil
+}
+
+// newProxy loads config from viper and builds the proxy. Retained as the test
+// entrypoint; start() uses loadConfig + newProxyWithConfig to avoid a second
+// config read once the logger has already consumed cfg.Logging.
+func newProxy(logger *zap.Logger) (*proxy.Proxy, error) {
+	cfg, err := loadConfig()
+	if err != nil {
+		return nil, err
+	}
+
+	return newProxyWithConfig(logger, cfg)
+}
+
+func newProxyWithConfig(logger *zap.Logger, cfg *config.Config) (*proxy.Proxy, error) {
+	logger.Debug("Gateway start called", zap.Any("config", viper.AllSettings()))
 
 	cfg.ResolveTwingateHost(logger)
 

@@ -42,6 +42,7 @@ type Config struct {
 	Kubernetes  *KubernetesConfig `yaml:"kubernetes,omitempty"`
 	SSH         *SSHConfig        `yaml:"ssh,omitempty"`
 	WebApp      *WebAppConfig     `yaml:"webApp,omitempty"`
+	Logging     *LoggingConfig    `yaml:"logging,omitempty"`
 }
 
 type WebAppConfig struct {
@@ -283,6 +284,12 @@ func (c *Config) Validate() error {
 	if c.SSH != nil {
 		if err := c.SSH.Validate(); err != nil {
 			return fmt.Errorf("ssh config: %w", err)
+		}
+	}
+
+	if c.Logging != nil {
+		if err := c.Logging.Validate(); err != nil {
+			return fmt.Errorf("logging config: %w", err)
 		}
 	}
 

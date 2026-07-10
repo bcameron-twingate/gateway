@@ -36,6 +36,15 @@ linters:
         linters:
           - err113
           - goconst
+      # Tests read temp files they just wrote; the variable-path warning is noise here.
+      - path: '_test\.go'
+        linters:
+          - gosec
+        text: 'G304'
+      # Test-only encoder factory returns an interface; benign in tests.
+      - path: '_test\.go'
+        linters:
+          - ireturn
   settings:
     ireturn:
       allow:
@@ -46,6 +55,7 @@ linters:
         - stdlib
         # custom values
         - Recorder
+        - Sink
         # golang.org/x/crypto/ssh
         - Signer
         - PublicKey
@@ -94,6 +104,7 @@ linters:
             case: goCamel
             initialism-overrides:
               CA: true
+              MB: true
 
 formatters:
   enable:
