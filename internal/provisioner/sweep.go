@@ -13,13 +13,29 @@ import (
 )
 
 // Run starts the periodic reconciliation sweep and blocks until the context is
-// cancelled. Each tick reconciles every target that has seen a drop-mode
-// session, removing managed users left orphaned by a crashed gateway. A
-// non-positive interval disables the sweep and Run returns immediately.
+// cancelled. It records the context so first-use reconciles can run, does one
+// immediate sweep pass, then reconciles on every interval tick: each pass
+// removes managed users left orphaned by a crashed gateway on targets that have
+// seen a drop-mode session. A non-positive interval disables the sweep and Run
+// returns immediately.
+//
+// Crash-recovery note: the tracked-target set is in-memory, so after a restart a
+// target's prior-crash orphans are reconciled the first time that target sees a
+// new drop-mode session — synchronously kicked via reconcileFirstUse, and again
+// on the next tick. Targets never reused after a crash are not swept, but they
+// hold no active session and are low risk.
 func (p *Provisioner) Run(ctx context.Context, interval time.Duration) {
 	if interval <= 0 {
 		return
 	}
+
+	p.mu.Lock()
+	p.baseCtx = ctx
+	p.mu.Unlock()
+
+	// Immediate pass so already-tracked targets are reconciled at startup rather
+	// than only after the first full interval.
+	p.sweep(ctx)
 
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -73,6 +89,17 @@ func (p *Provisioner) Reconcile(ctx context.Context, target string) error {
 	}
 
 	for _, member := range members {
+		// Members are read back from the target's group database; re-validate the
+		// name before acting on it (defense in depth — gateway-derived names always
+		// match, but a hand-edited /etc/group could smuggle something unexpected).
+		if !safeOSName.MatchString(member) {
+			p.opts.Logger.Warn("skipping marker-group member with an unexpected name",
+				zap.String("event", "sweep_skip_member"),
+				zap.String("member", member), zap.String("target", target))
+
+			continue
+		}
+
 		p.removeOrphan(ctx, refKey{osUser: member, target: target})
 	}
 
@@ -80,12 +107,13 @@ func (p *Provisioner) Reconcile(ctx context.Context, target string) error {
 }
 
 // markerGroupMembers returns the members of the marker group on a target. A
-// missing group (getent exits non-zero) yields no members rather than an error,
-// so a target that has never had a drop-mode user reconciles cleanly.
+// getent exit code of 2 ("no such group") yields no members; any other non-zero
+// exit (e.g. an NSS/transport failure) is surfaced as an error rather than
+// masked as an empty group, so a broken lookup never reads as "nothing to keep".
 func (p *Provisioner) markerGroupMembers(ctx context.Context, target string) ([]string, error) {
-	// `|| true` keeps the exit code zero when the group does not exist, so a
-	// genuine transport failure remains distinguishable from "no such group".
-	cmd := fmt.Sprintf("getent group %s 2>/dev/null || true", p.opts.MarkerGroup)
+	cmd := fmt.Sprintf(
+		`e=$(getent group %s); rc=$?; if [ "$rc" -eq 0 ]; then printf '%%s' "$e"; elif [ "$rc" -eq 2 ]; then printf ''; else exit "$rc"; fi`,
+		p.opts.MarkerGroup)
 
 	out, err := p.exec.Run(ctx, target, cmd)
 	if err != nil {
@@ -152,8 +180,16 @@ func (p *Provisioner) removeOrphan(ctx context.Context, key refKey) {
 		return
 	}
 
-	delete(p.users, key)
 	p.mu.Unlock()
 
+	// Keep the map entry in place across the network delete so a concurrent
+	// Provision contends on this same opMu rather than racing a fresh state.
 	p.deleteUser(ctx, key.osUser, key.target, reasonSweep)
+
+	p.mu.Lock()
+	if state.count == 0 {
+		delete(p.users, key)
+	}
+
+	p.mu.Unlock()
 }

@@ -120,13 +120,10 @@ func NewProxy(config Config) *SSHProxy {
 	// cert-minting path to reach targets as the sudoers-locked admin principal.
 	if config.accessEngine != nil {
 		executor := &sshAdminExecutor{
-			config:    &proxy.config,
-			dialer:    proxy.netDialer,
-			factory:   proxy.sshConnFactory,
+			proxy:     proxy,
 			adminUser: config.provDefaults.AdminUser,
 		}
 		proxy.provisioner = provisioner.New(executor, provisioner.Options{
-			AdminUser:   config.provDefaults.AdminUser,
 			MarkerGroup: config.provDefaults.MarkerGroup,
 			Shell:       config.provDefaults.Shell,
 			UIDMin:      config.provDefaults.UIDMin,
@@ -150,10 +147,11 @@ func (p *SSHProxy) Start(ctx context.Context, listener net.Listener) error {
 
 	p.downstreamConfig = downstreamConfig
 
-	// Start the drop-mode reconciliation sweep. It is a no-op when provisioning
-	// is not configured or the sweep interval is disabled, and it runs for the
-	// lifetime of the accept loop.
-	if p.provisioner != nil {
+	// Start the drop-mode reconciliation sweep only when at least one policy uses
+	// drop mode: keep-only (and stock) deployments never spool an orphan, so there
+	// is nothing to reconcile and no idle sweep goroutine is started. It is also a
+	// no-op when the sweep interval is disabled.
+	if p.provisioner != nil && p.config.provHasDrop {
 		go p.provisioner.Run(ctx, p.config.provDefaults.SweepInterval)
 	}
 

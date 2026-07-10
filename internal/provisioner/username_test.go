@@ -55,6 +55,25 @@ func TestDeriveUsername_Truncates(t *testing.T) {
 	assert.True(t, osNameSafe(got))
 }
 
+func TestDeriveUsername_TruncationDisambiguatesCollisions(t *testing.T) {
+	// Two distinct identities that share the same 32-char derived prefix must not
+	// collapse onto one OS username (which would share an account and home dir).
+	a := "this-is-a-very-long-shared-prefix-aaaaaaaa@corp.example.com"
+	b := "this-is-a-very-long-shared-prefix-bbbbbbbb@corp.example.com"
+
+	ua, err := DeriveUsername(a)
+	require.NoError(t, err)
+
+	ub, err := DeriveUsername(b)
+	require.NoError(t, err)
+
+	assert.NotEqual(t, ua, ub, "distinct identities must derive distinct usernames")
+	assert.LessOrEqual(t, len(ua), maxUsernameLength)
+	assert.LessOrEqual(t, len(ub), maxUsernameLength)
+	assert.True(t, osNameSafe(ua))
+	assert.True(t, osNameSafe(ub))
+}
+
 func TestDeriveUsername_Deterministic(t *testing.T) {
 	first, err := DeriveUsername("bcameron@twingate.com")
 	require.NoError(t, err)

@@ -21,8 +21,12 @@ var ErrInvalidUIDRange = errors.New("invalid UID range")
 //
 // The hash is FNV-1a over the identity, reduced into the range. FNV is not a
 // security primitive, but UID derivation needs only stability and even spread,
-// not collision resistance — a collision merely means two identities share a
-// UID, which the marker-group sweep and refcount already tolerate.
+// not collision resistance. Collisions are real (birthday bound within a finite
+// range) and are NOT harmless: two identities sharing a UID would let one read
+// the other's files. The provisioner therefore treats this value as a preferred
+// starting point and probes for the next free UID on collision
+// (see resolveFreeUID), so a collision costs determinism for the colliding
+// identity rather than cross-identity file exposure.
 func DeriveUID(identity string, minUID, maxUID int) (int, error) {
 	if minUID <= 0 || minUID >= maxUID {
 		return 0, ErrInvalidUIDRange

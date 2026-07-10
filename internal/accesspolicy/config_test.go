@@ -128,7 +128,25 @@ func TestPolicy_Validate(t *testing.T) {
 		{
 			name: "valid provisioning block",
 			mutate: func(p *Policy) {
-				p.Provisioning = &ProvisioningConfig{Mode: ProvisioningModeDrop, Groups: []string{"sudo", "docker"}}
+				p.Provisioning = &ProvisioningConfig{
+					Mode:                  ProvisioningModeDrop,
+					Groups:                []string{"sudo", "docker"},
+					AllowPrivilegedGroups: true,
+				}
+			},
+			wantErr: nil,
+		},
+		{
+			name: "privileged group without opt-in is rejected",
+			mutate: func(p *Policy) {
+				p.Provisioning = &ProvisioningConfig{Mode: ProvisioningModeDrop, Groups: []string{"sudo"}}
+			},
+			wantErr: ErrPrivilegedGroup,
+		},
+		{
+			name: "non-privileged group needs no opt-in",
+			mutate: func(p *Policy) {
+				p.Provisioning = &ProvisioningConfig{Mode: ProvisioningModeKeep, Groups: []string{"developers"}}
 			},
 			wantErr: nil,
 		},
@@ -199,6 +217,9 @@ func TestProvisioningDefaults_Validate(t *testing.T) {
 		{name: "bad marker group", defaults: ProvisioningDefaults{MarkerGroup: "bad/group"}, wantErr: ErrProvisioningMarker},
 		{name: "inverted uid range", defaults: ProvisioningDefaults{UIDMin: 2000, UIDMax: 1000}, wantErr: ErrProvisioningUIDRange},
 		{name: "partial uid range", defaults: ProvisioningDefaults{UIDMax: 2000}, wantErr: ErrProvisioningUIDRange},
+		{name: "valid shell", defaults: ProvisioningDefaults{Shell: "/usr/bin/zsh"}, wantErr: nil},
+		{name: "shell with metacharacters", defaults: ProvisioningDefaults{Shell: "/bin/bash; rm -rf /"}, wantErr: ErrProvisioningShell},
+		{name: "relative shell", defaults: ProvisioningDefaults{Shell: "bash"}, wantErr: ErrProvisioningShell},
 	}
 
 	for _, tt := range tests {

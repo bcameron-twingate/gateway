@@ -5,13 +5,20 @@ package provisioner
 
 import (
 	"errors"
+	"fmt"
+	"hash/fnv"
 	"strings"
 )
 
 // maxUsernameLength bounds the derived OS username. Traditional Linux useradd
-// rejects names longer than 32 characters, so the derivation truncates to keep
-// well within that limit.
+// rejects names longer than 32 characters, so the derivation truncates to
+// exactly that length (appending a short identity hash so two long identities
+// that share a prefix do not collapse onto the same account).
 const maxUsernameLength = 32
+
+// hashSuffixLen is the number of hex characters of the identity hash appended
+// when a derived name is truncated, to disambiguate prefix collisions.
+const hashSuffixLen = 6
 
 // ErrEmptyIdentity is returned when an identity cannot yield any valid OS
 // username characters (e.g. an empty or all-punctuation SSO identity).
@@ -45,24 +52,36 @@ func DeriveUsername(identity string) (string, error) {
 	}
 
 	name := collapseSeparators(b.String())
-	if len(name) > maxUsernameLength {
-		name = strings.Trim(name[:maxUsernameLength], "-")
-	}
-
 	if name == "" {
 		return "", ErrEmptyIdentity
 	}
 
 	// A leading digit is not a portable first character for a Unix login name;
-	// prefix an underscore so the result stays useradd-compatible.
+	// prefix "u-" so the result stays useradd-compatible.
 	if name[0] >= '0' && name[0] <= '9' {
 		name = "u-" + name
-		if len(name) > maxUsernameLength {
-			name = strings.Trim(name[:maxUsernameLength], "-")
-		}
 	}
 
-	return name, nil
+	return truncateWithHash(name, identity), nil
+}
+
+// truncateWithHash returns name unchanged when it fits, otherwise truncates it
+// and appends a short hash of the full identity. Without the hash, two distinct
+// identities sharing a 32-char prefix would derive the same OS username and
+// share one account, home directory, and audit attribution.
+func truncateWithHash(name, identity string) string {
+	if len(name) <= maxUsernameLength {
+		return name
+	}
+
+	h := fnv.New32a()
+	// Write never returns an error for the fnv hash.
+	_, _ = h.Write([]byte(identity))
+	suffix := fmt.Sprintf("%08x", h.Sum32())[:hashSuffixLen]
+
+	base := strings.Trim(name[:maxUsernameLength-hashSuffixLen-1], "-")
+
+	return base + "-" + suffix
 }
 
 // collapseSeparators reduces runs of '-' to a single '-' and trims leading and

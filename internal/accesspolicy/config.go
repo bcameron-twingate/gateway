@@ -45,6 +45,19 @@ const (
 // identity or config can inject shell metacharacters into a useradd/usermod line.
 var osNamePattern = regexp.MustCompile(`^[a-z_][a-z0-9_-]*$`)
 
+// shellPattern bounds a provisioning login shell to an absolute path of safe
+// characters, so the operator-supplied value cannot inject shell metacharacters
+// into the useradd command it is interpolated into.
+var shellPattern = regexp.MustCompile(`^/[A-Za-z0-9._/-]+$`)
+
+// privilegedGroups are OS groups that confer root-equivalent access. Granting
+// one via provisioning requires an explicit allowPrivilegedGroups acknowledgement
+// so a policy cannot silently hand out root through a group typo.
+var privilegedGroups = map[string]struct{}{
+	"root": {}, "sudo": {}, "wheel": {}, "docker": {},
+	"lxd": {}, "adm": {}, "shadow": {}, "disk": {},
+}
+
 // Validation errors returned by the access-policy config Validate methods.
 var (
 	ErrNoPolicies           = errors.New("access config must define at least one policy")
@@ -62,6 +75,8 @@ var (
 	ErrProvisioningAdmin    = errors.New("provisioning adminUser name is invalid")
 	ErrProvisioningMarker   = errors.New("provisioning markerGroup name is invalid")
 	ErrProvisioningUIDRange = errors.New("provisioning uidMin must be positive and less than uidMax")
+	ErrProvisioningShell    = errors.New("provisioning shell must be an absolute path with safe characters")
+	ErrPrivilegedGroup      = errors.New("provisioning group is privileged; set allowPrivilegedGroups: true to grant it")
 )
 
 // AccessConfig is the optional ssh.access section. A nil pointer means the
@@ -181,6 +196,10 @@ type ProvisioningConfig struct {
 	Mode string `yaml:"mode"`
 	// Groups are the OS groups granted to the provisioned user.
 	Groups []string `yaml:"groups"`
+	// AllowPrivilegedGroups must be true to grant a root-equivalent group (sudo,
+	// docker, wheel, …). It forces the operator to acknowledge that the policy
+	// hands out root-equivalent access, so a typo cannot do so silently.
+	AllowPrivilegedGroups bool `yaml:"allowPrivilegedGroups,omitempty"`
 }
 
 // InteractiveConfig configures interactive command interception (T2/T3).
@@ -211,6 +230,20 @@ func (c *AccessConfig) Validate() error {
 	}
 
 	return nil
+}
+
+// HasDropProvisioning reports whether any policy provisions in drop mode. It
+// lets the caller skip the reconciliation sweep entirely for keep-only (and
+// stock) deployments, where there is never an orphan to reconcile.
+func (c *AccessConfig) HasDropProvisioning() bool {
+	for i := range c.Policies {
+		prov := c.Policies[i].Provisioning
+		if prov != nil && prov.ModeOrDefault() == ProvisioningModeDrop {
+			return true
+		}
+	}
+
+	return false
 }
 
 // Validate checks a single policy for structural errors.
@@ -318,6 +351,10 @@ func (p *ProvisioningConfig) Validate() error {
 		if !osNamePattern.MatchString(group) {
 			return fmt.Errorf("%w: %q", ErrProvisioningGroup, group)
 		}
+
+		if _, privileged := privilegedGroups[group]; privileged && !p.AllowPrivilegedGroups {
+			return fmt.Errorf("%w: %q", ErrPrivilegedGroup, group)
+		}
 	}
 
 	return nil
@@ -342,6 +379,12 @@ func (d *ProvisioningDefaults) Validate() error {
 
 	if d.MarkerGroup != "" && !osNamePattern.MatchString(d.MarkerGroup) {
 		return fmt.Errorf("%w: %q", ErrProvisioningMarker, d.MarkerGroup)
+	}
+
+	// Shell is interpolated into the useradd command, so validate it at load
+	// (fail loud) rather than letting a bad value reach a target command.
+	if d.Shell != "" && !shellPattern.MatchString(d.Shell) {
+		return fmt.Errorf("%w: %q", ErrProvisioningShell, d.Shell)
 	}
 
 	// A partial or inverted UID range is a misconfiguration for drop mode; fail

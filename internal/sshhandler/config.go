@@ -72,6 +72,10 @@ type Config struct {
 	// solely for policies that define a provisioning block.
 	provDefaults accesspolicy.ProvisioningDefaults
 
+	// provHasDrop is true when at least one policy provisions in drop mode. Only
+	// then is the reconciliation sweep worth running.
+	provHasDrop bool
+
 	auditLog *config.AuditLogConfig
 	logger   *zap.Logger
 }
@@ -113,9 +117,12 @@ func NewConfig(auditLogConfig *config.AuditLogConfig, sshCfg *config.SSHConfig, 
 
 	var provDefaults accesspolicy.ProvisioningDefaults
 
+	var provHasDrop bool
+
 	if sshCfg.Access != nil {
 		accessEngine = accesspolicy.NewEngine(sshCfg.Access)
 		provDefaults = accesspolicy.ResolveProvisioningDefaults(sshCfg.Access.Provisioning)
+		provHasDrop = sshCfg.Access.HasDropProvisioning()
 	}
 
 	return &Config{
@@ -127,6 +134,7 @@ func NewConfig(auditLogConfig *config.AuditLogConfig, sshCfg *config.SSHConfig, 
 		gatewayUsername:  sshCfg.Gateway.Username,
 		accessEngine:     accessEngine,
 		provDefaults:     provDefaults,
+		provHasDrop:      provHasDrop,
 
 		auditLog: auditLogConfig,
 		logger:   logger,

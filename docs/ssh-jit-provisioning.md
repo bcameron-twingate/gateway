@@ -68,11 +68,9 @@ sudo passwd --lock gateway-admin      # no password login
 If the target uses `AuthorizedPrincipalsFile` rather than username-matched
 principals, add `gateway-admin` to that principals file for the account.
 
-### 2. Install the sudoers pattern lock
+### 2. Install the sudoers rule
 
-The admin account is authorized for **user management only** — never full root.
-This bounds the blast radius of a compromised gateway to auditable,
-pattern-locked user-management calls rather than root everywhere.
+The admin account is authorized to run only the three user-management binaries:
 
 ```text
 # /etc/sudoers.d/gateway-admin  (mode 0440, root:root)
@@ -91,6 +89,20 @@ sudo visudo -cf /etc/sudoers.d/gateway-admin   # must print "parsed OK"
 > The gateway always invokes the absolute binary paths (`/usr/sbin/useradd`, …)
 > so every command it runs stays inside this sudoers rule. On distros where these
 > binaries live elsewhere, adjust both the sudoers paths and confirm they match.
+
+**Blast-radius caveat — be precise about what this bounds.** The `*` wildcard
+matches *any arguments*, and `useradd`/`usermod` run as root are themselves a
+root-escalation path — e.g. `useradd -o -u 0 …` creates a second UID-0 account and
+`usermod -aG sudo …` grants root-equivalent membership. So the sudoers rule
+constrains a compromised gateway (or a leaked `gateway-admin` cert) to the
+*user-management binaries* and gives you an auditable sudo trail, but it does
+**not** reduce the ceiling below root. The gateway's own code never builds such
+commands, and the only attacker-influenced value (the derived username) is
+charset-validated, so this is not reachable through the gateway — it is the
+residual risk of the admin principal itself. Treat the `gateway-admin` CA-signing
+key as high-value, keep cert TTLs short, and for a hard bound replace the wildcard
+with a root-owned wrapper script that rejects UID/GID 0, `-o`/`-p`, and privileged
+`-G` targets (a planned hardening; see the fork's Session 9 review notes).
 
 ### 3. Create the marker group (drop mode only)
 
@@ -156,14 +168,59 @@ ssh:
         # Per-policy opt-in: absent block = connect as the resolved persona
         # using existing accounts (no provisioning).
         provisioning:
-          mode: keep            # or "drop" for ephemeral accounts
+          mode: keep                    # or "drop" for ephemeral accounts
           groups: [sudo]
+          allowPrivilegedGroups: true   # required to grant sudo/docker/wheel/…
 ```
 
 With the block above, a connection from an `Engineering` member creates (keep)
 the identity-derived account on first connect, adds it to `sudo`, and leaves it in
 place. Switch `mode` to `drop` to remove the account when the last session ends,
 with orphans reconciled by the periodic sweep.
+
+`groups` that confer root-equivalent access (`sudo`, `docker`, `wheel`, `root`,
+`lxd`, `adm`, `shadow`, `disk`) are **rejected at config load** unless the policy
+also sets `allowPrivilegedGroups: true`. This forces a deliberate acknowledgement
+so a typo or an over-broad `match` cannot silently hand out root. Group membership
+is only ever *added* (`usermod --append`); removing a group from `groups` does not
+revoke it from already-provisioned accounts.
+
+## Security model & residual risks
+
+- **Managed-ownership guard.** Every gateway-created account is stamped with a
+  managed marker in its GECOS field. The gateway only ever modifies or removes an
+  account that carries this marker, so a derived username that collides with a
+  pre-existing system/service account (e.g. a bare-username IdP producing `deploy`
+  or `jenkins`) is **refused loudly** rather than silently adopted, escalated, or
+  deleted.
+- **Sweep is doubly guarded.** The reconciliation sweep removes an account only
+  when it is in the marker group **and** its UID is inside `[uidMin, uidMax]`
+  **and** it has no live processes. A marker group that is mis-scoped or that a
+  human is accidentally added to therefore cannot cause the sweep to delete real
+  accounts. Deletion uses `userdel --remove` **without** `--force`, so the kernel
+  refuses to remove a user with running processes as a final backstop.
+- **HA (multiple gateways per target).** Refcounts are per-process, but deletion
+  consults the target — the only shared source of truth — for live processes
+  before removing a user, and `userdel` (no `--force`) refuses an in-use account.
+  Deterministic UIDs mean a re-created account is the *same* identity, so the
+  residual HA risk is bounded to session disruption, not cross-identity file
+  access. Crash orphans on a target are reconciled the first time that target sees
+  a new drop-mode session (kicked immediately, and again on the periodic tick);
+  targets never reused after a crash are not swept but hold no active session.
+- **UID collisions (drop mode).** Deterministic UIDs are hashed into a finite
+  range, so two identities can collide (birthday bound). The provisioner treats the
+  derived UID as a *preferred* value and probes for the next free UID in range on
+  collision — preserving availability at the cost of determinism for the colliding
+  identity, and never reusing a UID owned by a different account. Size `uidMin`/
+  `uidMax` for well above your expected identity count (the default range holds
+  100 000 UIDs).
+- **`keep` mode grows `/etc/passwd`.** `keep` never deletes, so every identity that
+  ever connects leaves a permanent account on each target it reached. This is by
+  design (durable attribution); on long-lived hosts with high identity churn,
+  monitor account growth and prune out-of-band if needed.
+- **Admin-connection cost.** Each provisioning operation opens a fresh admin SSH
+  session (and a CA cert mint); there is no pooling yet, so a burst of new
+  connections drives a proportional burst of admin sessions to the target.
 
 ## Metrics
 

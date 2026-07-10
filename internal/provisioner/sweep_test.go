@@ -40,15 +40,35 @@ func TestReconcile_RemovesOrphan(t *testing.T) {
 
 	const target = "prod-01"
 
-	// Simulate a user left behind by a crashed gateway: it exists and is in the
-	// marker group, but the provisioner holds no refcount for it.
-	fake.exists[key(target, "orphan-user")] = true
-	fake.marker[key(target, "orphan-user")] = true
+	// Simulate a user left behind by a crashed gateway: a managed account, in the
+	// reserved UID range, in the marker group, but with no refcount held.
+	fake.seedManaged(target, "orphan-user", 900500, true)
 
 	require.NoError(t, prov.Reconcile(context.Background(), target))
 
 	assert.False(t, fake.userExists(target, "orphan-user"), "orphaned managed user must be swept")
 	assert.Equal(t, 1, countMatching(fake.commands(), userdelPath))
+}
+
+func TestReconcile_SkipsUnmanagedMarkerMember(t *testing.T) {
+	fake := newFakeExecutor()
+	prov := testProvisioner(fake)
+
+	const target = "prod-01"
+
+	// An account that is in the marker group but was NOT created by the gateway
+	// (no managed marker, UID outside the reserved range) — e.g. a human mistakenly
+	// added to the marker group. The sweep must refuse to remove it.
+	fake.seedUnmanaged(target, "human-admin", 1001)
+
+	fake.mu.Lock()
+	fake.users[key(target, "human-admin")].marker = true
+	fake.mu.Unlock()
+
+	require.NoError(t, prov.Reconcile(context.Background(), target))
+
+	assert.True(t, fake.userExists(target, "human-admin"), "an unmanaged marker member must never be removed")
+	assert.Zero(t, countMatching(fake.commands(), userdelPath))
 }
 
 func TestReconcile_KeepsActiveUser(t *testing.T) {
