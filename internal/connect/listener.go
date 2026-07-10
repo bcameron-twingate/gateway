@@ -91,6 +91,7 @@ func NewListener(
 	channels map[token.ResourceType]chan<- Conn,
 	registry *prometheus.Registry,
 	logger *zap.Logger,
+	healthMetrics bool,
 ) (*Listener, error) {
 	tokenParser, err := token.NewParser(token.ParserConfig{
 		Network: twingateConfig.Network,
@@ -112,7 +113,12 @@ func NewListener(
 		TokenParser: tokenParser,
 	}
 
-	metrics := CreateProxyConnMetrics(registry)
+	var metricsOpts []ProxyConnMetricsOption
+	if healthMetrics {
+		metricsOpts = append(metricsOpts, WithTLSHandshakeErrorMetric())
+	}
+
+	metrics := CreateProxyConnMetrics(registry, metricsOpts...)
 
 	l := &Listener{
 		channels:         channels,

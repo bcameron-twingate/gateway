@@ -29,7 +29,28 @@ type ProxyConnMetrics struct {
 	tlsHandshakeErrors prometheus.Counter
 }
 
-func CreateProxyConnMetrics(registry *prometheus.Registry) *ProxyConnMetrics {
+// proxyConnMetricsOptions holds optional, opt-in metric registrations.
+type proxyConnMetricsOptions struct {
+	tlsHandshakeErrors bool
+}
+
+// ProxyConnMetricsOption toggles optional connect metrics.
+type ProxyConnMetricsOption func(*proxyConnMetricsOptions)
+
+// WithTLSHandshakeErrorMetric registers the tls_handshake_errors_total counter.
+// Without it the counter is neither registered nor incremented, keeping the
+// exported metric set byte-for-byte identical to stock upstream. It is enabled
+// by the opt-in health configuration section.
+func WithTLSHandshakeErrorMetric() ProxyConnMetricsOption {
+	return func(o *proxyConnMetricsOptions) { o.tlsHandshakeErrors = true }
+}
+
+func CreateProxyConnMetrics(registry *prometheus.Registry, opts ...ProxyConnMetricsOption) *ProxyConnMetrics {
+	var options proxyConnMetricsOptions
+	for _, opt := range opts {
+		opt(&options)
+	}
+
 	activeConn := prometheus.NewGauge(prometheus.GaugeOpts{
 		Namespace: metrics.Namespace,
 		Name:      "active_tcp_connections",
@@ -59,13 +80,20 @@ func CreateProxyConnMetrics(registry *prometheus.Registry) *ProxyConnMetrics {
 		Buckets:   prometheus.DefBuckets,
 	}, []string{"code"})
 
-	tlsHandshakeErrors := prometheus.NewCounter(prometheus.CounterOpts{
-		Namespace: metrics.Namespace,
-		Name:      "tls_handshake_errors_total",
-		Help:      "Total number of failed TLS handshakes on the connect listener",
-	})
+	collectors := []prometheus.Collector{activeConn, connTotal, connDuration, connectTotal, connectDuration}
 
-	registry.MustRegister(activeConn, connTotal, connDuration, connectTotal, connectDuration, tlsHandshakeErrors)
+	var tlsHandshakeErrors prometheus.Counter
+
+	if options.tlsHandshakeErrors {
+		tlsHandshakeErrors = prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: metrics.Namespace,
+			Name:      "tls_handshake_errors_total",
+			Help:      "Total number of failed TLS handshakes on the connect listener",
+		})
+		collectors = append(collectors, tlsHandshakeErrors)
+	}
+
+	registry.MustRegister(collectors...)
 
 	return &ProxyConnMetrics{
 		activeConn:         activeConn,
@@ -105,7 +133,13 @@ func (t *ProxyConnMetricsTracker) RecordConnectMetrics(code int) {
 	t.metrics.connectTotal.WithLabelValues(codeStr).Inc()
 }
 
-// RecordTLSHandshakeError records a failed TLS handshake on the connect listener.
+// RecordTLSHandshakeError records a failed TLS handshake on the connect
+// listener. It is a no-op when the tls_handshake_errors_total counter was not
+// registered (the default, opt-in via WithTLSHandshakeErrorMetric).
 func (t *ProxyConnMetricsTracker) RecordTLSHandshakeError() {
+	if t.metrics.tlsHandshakeErrors == nil {
+		return
+	}
+
 	t.metrics.tlsHandshakeErrors.Inc()
 }

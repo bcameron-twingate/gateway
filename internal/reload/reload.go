@@ -4,18 +4,33 @@
 // Package reload provides a small, reusable configuration hot-reload primitive.
 //
 // A Reloader re-reads the gateway configuration on demand (SIGHUP or a
-// filesystem change), re-validates it, and — only if it is valid — swaps it in
-// as the current config and notifies subscribers. An invalid or unreadable
-// configuration is rejected loudly and the previous configuration is kept, so a
-// bad edit never takes the running gateway down or drops active sessions.
+// filesystem change), re-validates it, applies it to every registered
+// subscriber, and — only if load, validation, and every subscriber all
+// succeed — swaps it in as the current config. An unreadable, invalid, or
+// unappliable configuration is rejected loudly and the previous configuration
+// is kept, so a bad edit never takes the running gateway down or drops active
+// sessions.
 //
-// The primitive is deliberately generic: features that hold reloadable state
-// (for example a policy table) register a Subscriber and receive the new config
-// when a reload succeeds.
+// # Scope of what a reload actually re-applies
+//
+// The reloader does not magically reconfigure every running subsystem. A
+// successful reload re-validates and swaps the in-memory configuration and
+// notifies subscribers, but a subsystem only picks up a change if it either
+// (a) has its own watcher, or (b) registers a Subscriber that applies the
+// change to its live state. In particular: the serving TLS certificate and key
+// are hot-reloaded by the connect package's own cert watcher, independent of
+// this reloader; most other settings (listener ports, protocol handlers, SSH
+// CA, audit-log sinks) are read once at startup and require a gateway restart
+// to take effect. Callers must not assume a "reload succeeded" log means an
+// arbitrary setting is now live — only the subscribers that were registered
+// have re-applied. This scoping is deliberate: reporting success for a change
+// that was not actually applied is a security hazard (an operator may believe a
+// tightened policy took effect when it did not).
 package reload
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -34,9 +49,12 @@ import (
 // on every reload attempt.
 type LoadFunc func() (*config.Config, error)
 
-// Subscriber is notified with the new configuration after a successful reload.
-// A returned error is logged as an operational warning but does not roll back
-// the reload — the configuration has already been validated.
+// Subscriber applies the newly loaded, validated configuration to a subsystem's
+// live state. A non-nil error fails the whole reload: the previous
+// configuration is retained and Reload reports the failure, rather than
+// swapping in a config that a subscriber could not fully apply. Subscribers
+// should therefore be atomic — apply the change or return an error without
+// leaving partial state.
 type Subscriber func(*config.Config) error
 
 // debounce coalesces bursts of filesystem events (editors often emit several
@@ -79,9 +97,15 @@ func (r *Reloader) Current() *config.Config {
 	return r.current
 }
 
-// Reload re-reads and validates the configuration. On success it becomes the
-// current config and subscribers are notified. On failure the previous config
-// is kept and the error is returned.
+// ErrSubscriberApply is returned when a subscriber fails to apply the reloaded
+// configuration; the previous configuration is retained.
+var ErrSubscriberApply = errors.New("subscriber failed to apply reloaded config")
+
+// Reload re-reads and validates the configuration, then applies it to every
+// subscriber. The new config becomes current only if load, validation, and all
+// subscribers succeed. On any failure the previous config is kept and the error
+// is returned — the reload is transactional, so a subscriber that cannot apply
+// the change never leaves the gateway advertising a config it did not adopt.
 func (r *Reloader) Reload() error {
 	cfg, err := r.load()
 	if err != nil {
@@ -92,17 +116,22 @@ func (r *Reloader) Reload() error {
 		return fmt.Errorf("reloaded config is invalid: %w", err)
 	}
 
-	r.mu.Lock()
-	r.current = cfg
+	r.mu.RLock()
 	subscribers := make([]Subscriber, len(r.subscribers))
 	copy(subscribers, r.subscribers)
-	r.mu.Unlock()
+	r.mu.RUnlock()
 
+	// Apply to subscribers before swapping so a failed apply keeps the previous
+	// config current rather than exposing a half-applied one.
 	for _, fn := range subscribers {
 		if err := fn(cfg); err != nil {
-			r.logger.Error("config reload subscriber failed to apply new config", zap.Error(err))
+			return fmt.Errorf("%w: %w", ErrSubscriberApply, err)
 		}
 	}
+
+	r.mu.Lock()
+	r.current = cfg
+	r.mu.Unlock()
 
 	return nil
 }
@@ -152,7 +181,10 @@ func (r *Reloader) reloadLogged() {
 		return
 	}
 
-	r.logger.Info("configuration reloaded successfully")
+	// Be explicit about what a reload does and does not re-apply, so operators
+	// do not read this as "every setting is now live". See the package doc.
+	r.logger.Info("configuration re-validated and reload subscribers applied; " +
+		"TLS certificates reload via their own watcher, all other configuration changes require a gateway restart to take effect")
 }
 
 // startWatcher sets up an fsnotify watcher on the given paths and returns a

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/Twingate/gateway/docs/config.schema.json",
   "title": "Twingate Gateway configuration",
-  "description": "Schema for the Gateway config.yaml. Optional sections (kubernetes, ssh, webApp) are pointer-optional: omit a section entirely for stock behavior. At least one protocol section must be present.",
+  "description": "Schema for the Gateway config.yaml. Optional sections (kubernetes, ssh, webApp, health) are pointer-optional: omit a section entirely for stock behavior. At least one protocol section must be present.",
   "type": "object",
   "additionalProperties": false,
   "required": ["twingate"],
@@ -32,7 +32,7 @@
       "type": "integer",
       "minimum": 0,
       "maximum": 65535,
-      "description": "Port for the Prometheus /metrics endpoint and the /healthz and /readyz health endpoints. Defaults to 9090."
+      "description": "Port for the Prometheus /metrics endpoint (and, when the health section is present, the /healthz and /readyz health endpoints). Defaults to 9090."
     },
     "auditLog": {
       "type": "object",
@@ -196,6 +196,17 @@
           "type": "object",
           "additionalProperties": { "type": "string" },
           "description": "Static response headers to inject."
+        }
+      }
+    },
+    "health": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Opt-in health endpoints and readiness probe. Omit for stock behavior: no /healthz or /readyz endpoints, no health gauges, and no control-plane readiness requests. When present, /healthz and /readyz are served on the metrics port.",
+      "properties": {
+        "controlPlane": {
+          "type": "boolean",
+          "description": "Enable the control-plane readiness check and the control_plane_connected gauge (both perform outbound requests to the Twingate control-plane JWKS endpoint). Defaults to true when the health section is present; set to false to serve the endpoints without probing the control plane."
         }
       }
     }

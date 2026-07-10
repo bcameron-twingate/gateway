@@ -42,7 +42,6 @@ func TestProxyConnMetricsTracker(t *testing.T) {
 		"twingate_gateway_client_connection_duration_seconds": {
 			"code": "200",
 		},
-		"twingate_gateway_tls_handshake_errors_total": {},
 	}
 
 	assert.Equal(t, expectedLabels, labelsByMetric)
@@ -66,7 +65,7 @@ func TestProxyConnMetricsTracker(t *testing.T) {
 
 func TestProxyConnMetrics_TLSHandshakeErrors(t *testing.T) {
 	reg := prometheus.NewRegistry()
-	metrics := CreateProxyConnMetrics(reg)
+	metrics := CreateProxyConnMetrics(reg, WithTLSHandshakeErrorMetric())
 
 	tracker := NewProxyConnMetricsTracker(ConnCategoryProxy, metrics)
 
@@ -76,4 +75,23 @@ func TestProxyConnMetrics_TLSHandshakeErrors(t *testing.T) {
 	tracker.RecordTLSHandshakeError()
 
 	assert.InDelta(t, 2.0, promtestutil.ToFloat64(metrics.tlsHandshakeErrors), 0.0001)
+}
+
+func TestProxyConnMetrics_TLSHandshakeErrorsNotRegisteredByDefault(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	metrics := CreateProxyConnMetrics(reg)
+
+	// Without the opt-in option the counter is absent and recording is a no-op,
+	// keeping the exported metric set byte-for-byte identical to upstream.
+	assert.Nil(t, metrics.tlsHandshakeErrors)
+
+	tracker := NewProxyConnMetricsTracker(ConnCategoryProxy, metrics)
+	tracker.RecordTLSHandshakeError()
+
+	families, err := reg.Gather()
+	require.NoError(t, err)
+
+	for _, f := range families {
+		assert.NotEqual(t, "twingate_gateway_tls_handshake_errors_total", f.GetName())
+	}
 }

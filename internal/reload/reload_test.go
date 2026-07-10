@@ -108,7 +108,7 @@ func TestReload_NotifiesAllSubscribers(t *testing.T) {
 	assert.Equal(t, 2, count)
 }
 
-func TestReload_SubscriberErrorStillSwapsConfig(t *testing.T) {
+func TestReload_SubscriberErrorFailsReloadAndKeepsOldConfig(t *testing.T) {
 	initial := validConfig("initial")
 	next := validConfig("next")
 
@@ -116,10 +116,36 @@ func TestReload_SubscriberErrorStillSwapsConfig(t *testing.T) {
 
 	r.Subscribe(func(_ *config.Config) error { return errors.New("apply failed") })
 
-	// A subscriber failing to apply is an operational warning, not a reload
-	// failure: the new config is valid, so it becomes current.
-	require.NoError(t, r.Reload())
-	assert.Same(t, next, r.Current())
+	// A subscriber that cannot apply the change fails the whole reload: the
+	// gateway must not advertise a config a subscriber could not adopt.
+	err := r.Reload()
+	require.ErrorIs(t, err, ErrSubscriberApply)
+
+	// The previous config is retained.
+	assert.Same(t, initial, r.Current())
+}
+
+func TestReload_LaterSubscriberErrorKeepsOldConfig(t *testing.T) {
+	initial := validConfig("initial")
+	next := validConfig("next")
+
+	r := New(func() (*config.Config, error) { return next, nil }, initial, zap.NewNop())
+
+	firstApplied := false
+
+	r.Subscribe(func(_ *config.Config) error {
+		firstApplied = true
+
+		return nil
+	})
+	r.Subscribe(func(_ *config.Config) error { return errors.New("second apply failed") })
+
+	require.Error(t, r.Reload())
+
+	// Even though an earlier subscriber succeeded, the reload as a whole fails
+	// and the config is not swapped.
+	assert.True(t, firstApplied)
+	assert.Same(t, initial, r.Current())
 }
 
 func TestRun_SIGHUPTriggersReload(t *testing.T) {

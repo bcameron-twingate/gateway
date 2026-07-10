@@ -6,10 +6,12 @@ SPDX-License-Identifier: MPL-2.0
 # Config Lifecycle & Health Endpoints
 
 This fork adds opt-in configuration lifecycle tooling and health/readiness
-endpoints to the Twingate Gateway. Every capability here is additive: a gateway
-launched with an unchanged `config.yaml` and no new flags behaves like stock
-upstream, except that it also answers `/healthz` and `/readyz` on the metrics
-port (see [Health endpoints](#health-endpoints)).
+endpoints to the Twingate Gateway. Every capability here is additive and
+disabled by default: a gateway launched with an unchanged `config.yaml` and no
+new flags behaves like stock upstream byte-for-byte — no `/healthz` or `/readyz`
+endpoints, no extra metrics, and no additional outbound requests. The health
+surface is enabled only when an explicit `health:` section is present (see
+[Health endpoints](#health-endpoints)).
 
 ## `gateway config validate`
 
@@ -58,6 +60,18 @@ Merge semantics:
 Omitting `--conf-dir` disables drop-ins entirely; loading is then byte-for-byte
 identical to stock upstream.
 
+### Drop-in directory permissions
+
+Because a drop-in fragment can override any configuration scalar (including
+security-relevant ones) or append a sink, the drop-in directory and every
+fragment must **not** be group- or world-writable. At load time the gateway
+`stat`s the directory and each fragment and refuses to start (or fails
+`config validate`) if any is more permissive than owner-write — POSIX mode bits
+`& 0o022 != 0`. Keep the directory at `0700`/`0750` and fragments at
+`0600`/`0640`, owned by the gateway's user. (The check is a no-op on Windows,
+where POSIX permission bits are not meaningful; production gateways run on
+Linux.)
+
 ## Hot reload
 
 Pass `--enable-reload` to `start` to reload configuration in place on `SIGHUP`
@@ -68,24 +82,48 @@ gateway start --config /etc/gateway/config.yaml --conf-dir /etc/gateway/conf.d -
 kill -HUP "$(pidof gateway)"   # or just edit a file under conf.d/
 ```
 
-On reload the gateway re-reads and re-validates the configuration. **If the new
-configuration is invalid, it is rejected loudly and the previous configuration
-is kept** — a bad edit never takes the gateway down and never drops active
+On reload the gateway re-reads and re-validates the configuration, then applies
+it to every registered subscriber. The swap is **transactional**: the new
+config becomes current only if load, validation, and every subscriber all
+succeed. **If the new configuration is unreadable, invalid, or a subscriber
+cannot apply it, the reload fails loudly and the previous configuration is
+kept** — a bad edit never takes the gateway down and never drops active
 sessions. Serving TLS material continues to hot-reload independently via the
 existing certificate watcher.
 
 Reload is off by default. Without `--enable-reload`, `SIGHUP` retains its stock
 behavior (process termination).
 
-> **Scope note.** On this branch the reloader validates and swaps in the new
-> configuration and exposes a subscription hook for components that hold
-> reloadable state; it does not rebuild live listeners or handlers (doing so
-> would drop sessions). Feature branches that own reloadable state (for example
-> a policy table) register a subscriber to apply changes live.
+> **Scope note — what a reload actually re-applies.** A successful reload
+> re-validates and swaps the in-memory configuration and notifies subscribers,
+> but it does **not** reconfigure every running subsystem. A subsystem picks up
+> a change only if it has its own watcher (the serving TLS certificate and key
+> reload this way) or registers a subscriber that applies the change to its live
+> state. Listener ports, protocol handlers, the SSH CA, and audit-log sinks are
+> read once at startup and **require a gateway restart** to take effect. The
+> success log line states this explicitly; do not read "reload succeeded" as
+> "every setting is now live". This scoping is deliberate — reporting success
+> for a change that was not applied would be a security hazard (an operator
+> could believe a tightened policy took effect when it did not).
 
 ## Health endpoints
 
-Two endpoints are served on the metrics port (`metricsPort`, default `9090`):
+Health endpoints are **opt-in**. Add a `health:` section to enable them; with no
+`health:` section the metrics server serves only `/metrics` and the gateway
+makes no control-plane readiness requests, exactly like stock upstream.
+
+```yaml
+# Enable /healthz, /readyz, and the health gauges (control-plane probe on).
+health: {}
+
+# Serve the endpoints but do not probe (or export a gauge for) the control
+# plane — useful when outbound egress to the control plane is restricted.
+health:
+  controlPlane: false
+```
+
+When enabled, two endpoints are served on the metrics port (`metricsPort`,
+default `9090`):
 
 | Endpoint   | Meaning                                                                 |
 |------------|-------------------------------------------------------------------------|
@@ -95,8 +133,13 @@ Two endpoints are served on the metrics port (`metricsPort`, default `9090`):
 Readiness checks:
 
 - **control-plane** — the Twingate control-plane JWKS endpoint is reachable
-  (result cached briefly to avoid hammering it).
+  (result cached briefly to avoid hammering it). Included only when
+  `health.controlPlane` is not set to `false`.
 - **tls-certificate** — the serving certificate is loadable and not expired.
+  Included only when a static `tls.certificateFile` is configured; when no
+  static certificate file is set (for example when the serving leaf is managed
+  in memory) this file-based check is **not applicable and is skipped** rather
+  than failing readiness.
 
 The CA, when configured, is validated at startup — the gateway refuses to start
 otherwise — so it needs no runtime readiness probe.
@@ -120,13 +163,15 @@ Example `/readyz` body when unhealthy (`503`):
 ## Metrics
 
 The following gateway-health metrics are added (all in the
-`twingate_gateway_` namespace), additive to the existing connection metrics:
+`twingate_gateway_` namespace), additive to the existing connection metrics.
+**They are exported only when the `health:` section is present**; without it the
+metric set is byte-for-byte identical to stock upstream:
 
-| Metric                                    | Type       | Meaning                                                      |
-|-------------------------------------------|------------|--------------------------------------------------------------|
-| `control_plane_connected`                 | gauge      | `1` when the control plane is reachable, `0` otherwise.      |
-| `tls_certificate_expiry_seconds`          | gauge      | Serving certificate `NotAfter` as a Unix timestamp.          |
-| `tls_handshake_errors_total`              | counter    | Failed TLS handshakes on the connect listener.               |
+| Metric                                    | Type       | Meaning                                                      | Exported when |
+|-------------------------------------------|------------|--------------------------------------------------------------|---------------|
+| `control_plane_connected`                 | gauge      | `1` when the control plane is reachable, `0` otherwise.      | `health.controlPlane` not `false` |
+| `tls_certificate_expiry_seconds`          | gauge      | Serving certificate `NotAfter` as a Unix timestamp.          | `tls.certificateFile` set |
+| `tls_handshake_errors_total`              | counter    | Failed TLS handshakes on the connect listener.               | `health:` section present |
 
 Active sessions (`active_tcp_connections`), per-connection counts
 (`tcp_connections_total`), and CONNECT authentication results

@@ -20,7 +20,6 @@ import (
 
 	gatewayconfig "gateway/internal/config"
 	"gateway/internal/connect"
-	"gateway/internal/health"
 	"gateway/internal/httpproxy"
 	"gateway/internal/kuberneteshandler"
 	"gateway/internal/metrics"
@@ -110,25 +109,19 @@ func NewProxy(config *gatewayconfig.Config, registry *prometheus.Registry, logge
 
 	sessionrecorder.RegisterRecordedSessionMetrics(metrics.Namespace, registry)
 
-	probe := newControlPlaneProbe(config, logger)
-	checker := newHealthChecker(config, probe)
+	// Health endpoints, the control-plane probe, and the gateway health gauges
+	// are opt-in. With no health section the metrics server serves only
+	// /metrics and no additional gauges are registered, matching stock upstream
+	// behavior byte-for-byte.
+	var healthEndpoints map[string]http.Handler
 
-	metrics.RegisterGatewayMetrics(registry, metrics.GatewayMetricsOpts{
-		ControlPlaneConnected: func() float64 {
-			if probe.Healthy() {
-				return 1
-			}
-
-			return 0
-		},
-		CertificateExpiryUnix: func() float64 {
-			return health.CertificateExpiryUnix(config.TLS.CertificateFile)
-		},
-	})
+	if config.Health != nil {
+		healthEndpoints = buildHealth(config, registry, logger)
+	}
 
 	metricsServer := metrics.NewServer(metrics.Config{
 		Registry:      registry,
-		ExtraHandlers: healthHandlers(checker),
+		ExtraHandlers: healthEndpoints,
 	})
 
 	return &Proxy{
@@ -186,6 +179,7 @@ func (p *Proxy) Start() error {
 		channels,
 		p.registry,
 		p.logger,
+		p.config.Health != nil,
 	)
 	if err != nil {
 		return fmt.Errorf("failed to create connect listener: %w", err)
