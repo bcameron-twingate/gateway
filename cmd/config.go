@@ -51,7 +51,13 @@ func validateConfig(configPath, dropinDir string) error {
 		return fmt.Errorf("%w: --config is required", config.ErrRequired)
 	}
 
-	cfg, err := config.LoadWithDropins(configPath, dropinDir)
+	// Strict decode (reject unknown keys) so the validate result is a faithful
+	// capability signal: a binary that does not understand a config section must
+	// FAIL validation of it, not silently drop it. gwops's capability probe
+	// depends on this to distinguish fork features from stock (see
+	// config.LoadWithDropinsStrict / config.LoadStrict). The start path stays
+	// lenient.
+	cfg, err := config.LoadWithDropinsStrict(configPath, dropinDir)
 	if err != nil {
 		return fmt.Errorf("failed to load config: %w", err)
 	}

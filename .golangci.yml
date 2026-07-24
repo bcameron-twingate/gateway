@@ -87,6 +87,11 @@ linters:
         - name: unhandled-error
           arguments:
             - "bytes.Buffer.Write"
+            # In-memory string/byte builders never return a meaningful error;
+            # ignoring it is idiomatic (same rationale as bytes.Buffer.Write).
+            - "strings.Builder.WriteRune"
+            - "strings.Builder.WriteString"
+            - "fmt.Fprintf"
     tagliatelle:
       case:
         extended-rules:

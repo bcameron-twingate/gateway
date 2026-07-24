@@ -4,6 +4,7 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -38,7 +39,26 @@ var ErrInsecureDropinPerms = errors.New("drop-in path is group- or world-writabl
 // When dropinDir is empty this is exactly equivalent to Load, so a gateway
 // launched without a configured drop-in directory behaves identically to stock.
 func LoadWithDropins(basePath, dropinDir string) (*Config, error) {
+	return loadMergedConfig(basePath, dropinDir, false)
+}
+
+// LoadWithDropinsStrict is LoadWithDropins with unknown-key rejection
+// (KnownFields) applied to the final decode into *Config. This is the loader the
+// `config validate` subcommand uses: gwops's capability probe tells a binary
+// that understands a config section apart from one that would silently drop it
+// by asking the binary to validate a snippet, and that signal is only meaningful
+// under strict decoding (see LoadStrict). The start path stays lenient via
+// LoadWithDropins so forward-compatible configs are not a startup hazard.
+func LoadWithDropinsStrict(basePath, dropinDir string) (*Config, error) {
+	return loadMergedConfig(basePath, dropinDir, true)
+}
+
+func loadMergedConfig(basePath, dropinDir string, strict bool) (*Config, error) {
 	if dropinDir == "" {
+		if strict {
+			return LoadStrict(basePath)
+		}
+
 		return Load(basePath)
 	}
 
@@ -97,7 +117,13 @@ func LoadWithDropins(basePath, dropinDir string) (*Config, error) {
 	}
 
 	cfg := newDefaultConfig()
-	if err := yaml.Unmarshal(mergedData, cfg); err != nil {
+
+	dec := yaml.NewDecoder(bytes.NewReader(mergedData))
+	if strict {
+		dec.KnownFields(true)
+	}
+
+	if err := dec.Decode(cfg); err != nil {
 		return nil, fmt.Errorf("failed to parse merged config: %w", err)
 	}
 
