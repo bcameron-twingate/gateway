@@ -55,21 +55,28 @@ func TestRewrite(t *testing.T) {
 
 func TestCreateTransport(t *testing.T) {
 	t.Run("Success with bearer token", func(t *testing.T) {
-		transport, err := createTransport("test-token", "", "../../test/data/api_server/tls.crt")
+		transport, err := createTransport("test-token", "", "../../test/data/api_server/tls.crt", "")
+
+		require.NoError(t, err)
+		assert.NotNil(t, transport)
+	})
+
+	t.Run("Success with dial-address override", func(t *testing.T) {
+		transport, err := createTransport("test-token", "", "../../test/data/api_server/tls.crt", "10.0.0.16:6443")
 
 		require.NoError(t, err)
 		assert.NotNil(t, transport)
 	})
 
 	t.Run("Fails with nonexistent CA file", func(t *testing.T) {
-		transport, err := createTransport("test-token", "", "/nonexistent/ca.crt")
+		transport, err := createTransport("test-token", "", "/nonexistent/ca.crt", "")
 
 		require.Error(t, err)
 		assert.Nil(t, transport)
 	})
 
 	t.Run("Fails with invalid CA PEM content", func(t *testing.T) {
-		transport, err := createTransport("test-token", "", "../../test/data/proxy/tls.key")
+		transport, err := createTransport("test-token", "", "../../test/data/proxy/tls.key", "")
 
 		require.Error(t, err)
 		require.ErrorIs(t, err, errUpstreamTLSConfigFailed)

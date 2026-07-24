@@ -4,10 +4,13 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,11 +23,14 @@ import (
 )
 
 var (
-	ErrRequired          = errors.New("required field is missing")
-	ErrInvalidPort       = errors.New("invalid port number")
-	ErrDuplicateUpstream = errors.New("duplicate upstream name")
-	ErrInvalidSSHKeyType = errors.New("invalid SSH key type")
-	ErrNegativeTTL       = errors.New("TTL must be non-negative")
+	ErrRequired            = errors.New("required field is missing")
+	ErrInvalidPort         = errors.New("invalid port number")
+	ErrDuplicateUpstream   = errors.New("duplicate upstream name")
+	ErrMultipleDefaults    = errors.New("at most one upstream without a match may be configured (the default entry)")
+	ErrDuplicateMatch      = errors.New("duplicate match value")
+	ErrInvalidUpstreamAddr = errors.New("invalid upstream address")
+	ErrInvalidSSHKeyType   = errors.New("invalid SSH key type")
+	ErrNegativeTTL         = errors.New("TTL must be non-negative")
 )
 
 const (
@@ -103,8 +109,19 @@ type KubernetesConfig struct {
 	Upstreams []KubernetesUpstream `yaml:"upstreams"`
 }
 
+// KubernetesUpstream describes one credentialled Kubernetes API upstream.
+//
+// Match and Address are the opt-in multi-upstream fields: when every upstream
+// leaves them empty the behavior is byte-for-byte the stock single-upstream
+// path (upstreams[0] is used). Match selects this upstream by the connection's
+// resource address (exact string or a "*" glob); at most one upstream may omit
+// Match, and that one is the fallback default. Address overrides the TCP dial
+// target (host[:port]) when the resource address is not directly reachable
+// (e.g. a k3s API on :6443 behind a portless resource address — live-test F5).
 type KubernetesUpstream struct {
 	Name            string `yaml:"name"`
+	Match           string `yaml:"match,omitempty"`
+	Address         string `yaml:"address,omitempty"`
 	BearerToken     string `yaml:"bearerToken,omitempty"`
 	BearerTokenFile string `yaml:"bearerTokenFile,omitempty"`
 	CAFile          string `yaml:"caFile,omitempty"`
@@ -245,6 +262,36 @@ func Load(path string) (*Config, error) {
 	return cfg, nil
 }
 
+// LoadStrict loads a config like Load but rejects unknown keys (KnownFields).
+//
+// This is the entry point the `config validate` subcommand must use: gwops's
+// capability probe distinguishes a multi-upstream binary from one that would
+// silently drop the `match`/`address` keys by asking the binary to validate a
+// match-based config. That signal is only meaningful if unknown keys are
+// rejected — under lenient decoding every binary "accepts" the snippet.
+//
+// The start path (Load) intentionally stays lenient/byte-for-byte with stock
+// upstream so forward-compatible configs are not a startup hazard; only the
+// validate path is strict.
+func LoadStrict(path string) (*Config, error) {
+	// #nosec G304 -- file path is from trusted operator configuration
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read config file: %w", err)
+	}
+
+	cfg := newDefaultConfig()
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+
+	if err := dec.Decode(cfg); err != nil {
+		return nil, fmt.Errorf("failed to parse config file: %w", err)
+	}
+
+	return cfg, nil
+}
+
+// stripNetworkPrefix lowercases hostname and removes a leading "<network>." label if present.
 func stripNetworkPrefix(hostname, network string) string {
 	return strings.TrimPrefix(hostname, network+".")
 }
@@ -351,6 +398,8 @@ func (t *TLSConfig) Validate() error {
 
 func (k *KubernetesConfig) Validate() error {
 	upstreamNames := make(map[string]struct{})
+	matchValues := make(map[string]struct{})
+	defaultCount := 0
 
 	for i, upstream := range k.Upstreams {
 		if err := upstream.Validate(); err != nil {
@@ -362,6 +411,22 @@ func (k *KubernetesConfig) Validate() error {
 		}
 
 		upstreamNames[upstream.Name] = struct{}{}
+
+		if upstream.Match == "" {
+			defaultCount++
+
+			continue
+		}
+
+		if _, exists := matchValues[upstream.Match]; exists {
+			return fmt.Errorf("%w: %q", ErrDuplicateMatch, upstream.Match)
+		}
+
+		matchValues[upstream.Match] = struct{}{}
+	}
+
+	if defaultCount > 1 {
+		return ErrMultipleDefaults
 	}
 
 	return nil
@@ -374,6 +439,44 @@ func (k *KubernetesUpstream) Validate() error {
 
 	if k.BearerToken == "" && k.BearerTokenFile == "" {
 		return fmt.Errorf("%w: either bearerToken or bearerTokenFile is required", ErrRequired)
+	}
+
+	if k.Address != "" {
+		if err := validateUpstreamAddress(k.Address); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// validateUpstreamAddress accepts a dial-target override of the form "host" or
+// "host:port". A present port must be a valid 1-65535 number, and the host must
+// be non-empty. The match/glob pattern itself needs no validation: go-glob
+// treats any string as a valid pattern (a pattern without "*" is an exact match).
+func validateUpstreamAddress(addr string) error {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		var addrErr *net.AddrError
+		if errors.As(err, &addrErr) && strings.Contains(addrErr.Err, "missing port") {
+			// Bare host with no port — acceptable.
+			return nil
+		}
+
+		return fmt.Errorf("%w: %q: %w", ErrInvalidUpstreamAddr, addr, err)
+	}
+
+	if host == "" {
+		return fmt.Errorf("%w: %q: host is empty", ErrInvalidUpstreamAddr, addr)
+	}
+
+	if port == "" {
+		return fmt.Errorf("%w: %q: port is empty", ErrInvalidUpstreamAddr, addr)
+	}
+
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 {
+		return fmt.Errorf("%w: %q: port must be 1-65535", ErrInvalidUpstreamAddr, addr)
 	}
 
 	return nil

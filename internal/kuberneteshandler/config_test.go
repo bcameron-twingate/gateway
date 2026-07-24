@@ -33,9 +33,29 @@ func TestNewConfig(t *testing.T) {
 		cfg, err := NewConfig(auditLogConfig, k8sConfig, nil, zap.NewNop())
 
 		require.NoError(t, err)
-		assert.Equal(t, "test-token", cfg.bearerToken)
-		assert.Empty(t, cfg.bearerTokenFile)
-		assert.Equal(t, "/path/to/ca.crt", cfg.caFile)
+		require.Len(t, cfg.upstreams, 1)
+		assert.Equal(t, "test-token", cfg.upstreams[0].bearerToken)
+		assert.Empty(t, cfg.upstreams[0].bearerTokenFile)
+		assert.Equal(t, "/path/to/ca.crt", cfg.upstreams[0].caFile)
+		assert.Empty(t, cfg.upstreams[0].match)
+		assert.Empty(t, cfg.upstreams[0].dialAddress)
+	})
+
+	t.Run("Preserves match and address for multi-upstream", func(t *testing.T) {
+		k8sConfig := &config.KubernetesConfig{
+			Upstreams: []config.KubernetesUpstream{
+				{Name: "prod", Match: "10.0.0.*", Address: "10.0.0.16:6443", BearerToken: "t"},
+				{Name: "default", BearerToken: "t"},
+			},
+		}
+
+		cfg, err := NewConfig(auditLogConfig, k8sConfig, nil, zap.NewNop())
+
+		require.NoError(t, err)
+		require.Len(t, cfg.upstreams, 2)
+		assert.Equal(t, "10.0.0.*", cfg.upstreams[0].match)
+		assert.Equal(t, "10.0.0.16:6443", cfg.upstreams[0].dialAddress)
+		assert.Empty(t, cfg.upstreams[1].match)
 	})
 
 	t.Run("Error when in-cluster discovery fails (no upstreams)", func(t *testing.T) {

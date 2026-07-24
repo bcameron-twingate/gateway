@@ -286,6 +286,95 @@ func TestLoad_FileNotFound(t *testing.T) {
 	assert.Contains(t, err.Error(), "failed to read config file")
 }
 
+// TestLoadStrict covers the strict-decode entry point used by the capability
+// probe: it must accept a well-formed multi-upstream config and reject any
+// unknown key, so gwops's `config validate` probe can tell a multi-upstream
+// binary apart from one that would silently drop the match/address keys.
+func TestLoadStrict(t *testing.T) {
+	t.Run("accepts a valid match-based multi-upstream config", func(t *testing.T) {
+		yaml := `
+twingate:
+  network: "acme"
+tls:
+  certificateFile: "tls.crt"
+  privateKeyFile: "tls.key"
+kubernetes:
+  upstreams:
+    - name: prod
+      match: "10.0.0.*"
+      bearerTokenFile: "/etc/gateway/prod.token"
+      caFile: "/etc/gateway/prod-ca.crt"
+    - name: staging
+      match: "10.1.0.16"
+      address: "10.1.0.16:6443"
+      bearerTokenFile: "/etc/gateway/staging.token"
+      caFile: "/etc/gateway/staging-ca.crt"
+    - name: default
+      bearerTokenFile: "/etc/gateway/default.token"
+      caFile: "/etc/gateway/default-ca.crt"
+`
+		tmpFile := filepath.Join(t.TempDir(), "config.yaml")
+		require.NoError(t, os.WriteFile(tmpFile, []byte(yaml), 0600))
+
+		cfg, err := LoadStrict(tmpFile)
+		require.NoError(t, err)
+		require.NotNil(t, cfg)
+		require.NotNil(t, cfg.Kubernetes)
+		require.Len(t, cfg.Kubernetes.Upstreams, 3)
+		assert.Equal(t, "10.0.0.*", cfg.Kubernetes.Upstreams[0].Match)
+		assert.Equal(t, "10.1.0.16:6443", cfg.Kubernetes.Upstreams[1].Address)
+		// Defaults still applied on the strict path.
+		assert.Equal(t, 8443, cfg.Port)
+	})
+
+	t.Run("rejects an unknown top-level key", func(t *testing.T) {
+		yaml := `
+twingate:
+  network: "acme"
+tls:
+  certificateFile: "tls.crt"
+  privateKeyFile: "tls.key"
+kubernetes: {}
+bogusTopLevel: true
+`
+		tmpFile := filepath.Join(t.TempDir(), "config.yaml")
+		require.NoError(t, os.WriteFile(tmpFile, []byte(yaml), 0600))
+
+		_, err := LoadStrict(tmpFile)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "bogusTopLevel")
+	})
+
+	t.Run("rejects an unknown key inside an upstream entry", func(t *testing.T) {
+		// A binary without multi-upstream support would silently drop `match`;
+		// strict decode makes the probe meaningful by rejecting unknown keys.
+		yaml := `
+twingate:
+  network: "acme"
+tls:
+  certificateFile: "tls.crt"
+  privateKeyFile: "tls.key"
+kubernetes:
+  upstreams:
+    - name: prod
+      bearerToken: "token"
+      totallyUnknownField: "x"
+`
+		tmpFile := filepath.Join(t.TempDir(), "config.yaml")
+		require.NoError(t, os.WriteFile(tmpFile, []byte(yaml), 0600))
+
+		_, err := LoadStrict(tmpFile)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "totallyUnknownField")
+	})
+
+	t.Run("propagates a missing file error", func(t *testing.T) {
+		_, err := LoadStrict("/nonexistent/config.yaml")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to read config file")
+	})
+}
+
 func TestConfig_Validate(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -456,6 +545,49 @@ func TestKubernetesConfig_Validate(t *testing.T) {
 			wantErr:     true,
 			errContains: "\"prod-k8s\"",
 		},
+		{
+			name: "valid match-based upstreams with single default",
+			k8s: KubernetesConfig{
+				Upstreams: []KubernetesUpstream{
+					{Name: "prod", Match: "10.0.0.*", BearerToken: "token"},
+					{Name: "staging", Match: "10.1.0.16", Address: "10.1.0.16:6443", BearerToken: "token"},
+					{Name: "default", BearerToken: "token"},
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "more than one matchless default entry",
+			k8s: KubernetesConfig{
+				Upstreams: []KubernetesUpstream{
+					{Name: "a", BearerToken: "token"},
+					{Name: "b", BearerToken: "token"},
+				},
+			},
+			wantErr:     true,
+			errContains: "at most one upstream without a match",
+		},
+		{
+			name: "duplicate match values",
+			k8s: KubernetesConfig{
+				Upstreams: []KubernetesUpstream{
+					{Name: "a", Match: "10.0.0.16", BearerToken: "token"},
+					{Name: "b", Match: "10.0.0.16", BearerToken: "token"},
+				},
+			},
+			wantErr:     true,
+			errContains: "duplicate match",
+		},
+		{
+			name: "invalid dial address",
+			k8s: KubernetesConfig{
+				Upstreams: []KubernetesUpstream{
+					{Name: "a", Match: "10.0.0.16", Address: "10.0.0.16:not-a-port", BearerToken: "token"},
+				},
+			},
+			wantErr:     true,
+			errContains: "invalid upstream address",
+		},
 	}
 
 	for _, tt := range tests {
@@ -505,6 +637,33 @@ func TestKubernetesUpstream_Validate(t *testing.T) {
 			upstream:    KubernetesUpstream{Name: "k8s"},
 			wantErr:     true,
 			errContains: "bearerToken or bearerTokenFile is required",
+		},
+		{
+			name:     "valid with match and bare-host address",
+			upstream: KubernetesUpstream{Name: "k8s", Match: "10.0.0.*", Address: "10.0.0.16", BearerToken: "token"},
+			wantErr:  false,
+		},
+		{
+			name:     "valid with host:port address",
+			upstream: KubernetesUpstream{Name: "k8s", Match: "10.0.0.16", Address: "10.0.0.16:6443", BearerToken: "token"},
+			wantErr:  false,
+		},
+		{
+			name:     "valid with DNS host address",
+			upstream: KubernetesUpstream{Name: "k8s", Match: "cluster.internal", Address: "cluster.internal:6443", BearerToken: "token"},
+			wantErr:  false,
+		},
+		{
+			name:        "address with empty port",
+			upstream:    KubernetesUpstream{Name: "k8s", Address: "10.0.0.16:", BearerToken: "token"},
+			wantErr:     true,
+			errContains: "invalid upstream address",
+		},
+		{
+			name:        "address with out-of-range port",
+			upstream:    KubernetesUpstream{Name: "k8s", Address: "10.0.0.16:70000", BearerToken: "token"},
+			wantErr:     true,
+			errContains: "invalid upstream address",
 		},
 	}
 
