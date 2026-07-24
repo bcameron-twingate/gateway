@@ -18,6 +18,11 @@ const Namespace = "twingate_gateway"
 
 type Config struct {
 	Registry *prometheus.Registry
+
+	// ExtraHandlers registers additional routes on the metrics mux, keyed by
+	// path (for example /healthz and /readyz). Nil leaves the server serving
+	// only /metrics, matching stock behavior.
+	ExtraHandlers map[string]http.Handler
 }
 
 type Server struct {
@@ -32,6 +37,10 @@ func NewServer(config Config) *Server {
 		config.Registry,
 		promhttp.HandlerFor(config.Registry, promhttp.HandlerOpts{Registry: config.Registry}),
 	))
+
+	for path, handler := range config.ExtraHandlers {
+		mux.Handle(path, handler)
+	}
 
 	server := &http.Server{
 		// G112 - Protect against Slowloris attack

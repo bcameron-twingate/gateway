@@ -4,6 +4,8 @@
 package metrics
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -33,4 +35,33 @@ func TestInitMetricCollectors(t *testing.T) {
 	}
 
 	assert.Subset(t, registeredMetrics, expectedMetrics)
+}
+
+func TestNewServer_ServesExtraHandlers(t *testing.T) {
+	srv := NewServer(Config{
+		Registry: prometheus.NewRegistry(),
+		ExtraHandlers: map[string]http.Handler{
+			"/healthz": http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("live"))
+			}),
+		},
+	})
+
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	srv.server.Handler.ServeHTTP(rr, req)
+
+	assert.Equal(t, http.StatusOK, rr.Code)
+	assert.Equal(t, "live", rr.Body.String())
+}
+
+func TestNewServer_NoExtraHandlersStillServesMetrics(t *testing.T) {
+	srv := NewServer(Config{Registry: prometheus.NewRegistry()})
+
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	srv.server.Handler.ServeHTTP(rr, req)
+
+	assert.Equal(t, http.StatusOK, rr.Code)
 }

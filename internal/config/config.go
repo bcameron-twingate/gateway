@@ -44,10 +44,44 @@ type Config struct {
 	Kubernetes  *KubernetesConfig `yaml:"kubernetes,omitempty"`
 	SSH         *SSHConfig        `yaml:"ssh,omitempty"`
 	WebApp      *WebAppConfig     `yaml:"webApp,omitempty"`
+	Health      *HealthConfig     `yaml:"health,omitempty"`
 }
 
 type WebAppConfig struct {
 	Headers map[string]string `yaml:"headers,omitempty"`
+}
+
+// HealthConfig is the opt-in configuration for the gateway's health endpoints
+// and control-plane readiness probe.
+//
+// When this section is absent (nil) the gateway serves only /metrics and
+// performs no control-plane readiness requests, matching stock upstream
+// behavior byte-for-byte: no /healthz or /readyz handlers are registered and
+// neither the control_plane_connected nor tls_certificate_expiry_seconds gauges
+// (nor the tls_handshake_errors_total counter) are exported. When present,
+// /healthz and /readyz are served on the metrics server and the gauges are
+// registered.
+type HealthConfig struct {
+	// ControlPlane enables the control-plane readiness check and the
+	// control_plane_connected gauge. Both perform periodic outbound requests to
+	// the Twingate control-plane JWKS endpoint. It defaults to enabled when the
+	// health section is present; set it to false to serve the endpoints without
+	// probing the control plane.
+	ControlPlane *bool `yaml:"controlPlane,omitempty"`
+}
+
+// ControlPlaneEnabled reports whether the control-plane readiness probe and
+// gauge should be active. It defaults to true when unset so that a bare
+// `health: {}` section enables the full readiness surface.
+func (h *HealthConfig) ControlPlaneEnabled() bool {
+	return h.ControlPlane == nil || *h.ControlPlane
+}
+
+// Validate checks the health configuration. It currently imposes no
+// constraints beyond well-formed YAML, but exists for consistency with the
+// other config sections and reserves the seam for future fields.
+func (h *HealthConfig) Validate() error {
+	return nil
 }
 
 type TwingateConfig struct {
@@ -286,6 +320,12 @@ func (c *Config) Validate() error {
 	if c.SSH != nil {
 		if err := c.SSH.Validate(); err != nil {
 			return fmt.Errorf("ssh config: %w", err)
+		}
+	}
+
+	if c.Health != nil {
+		if err := c.Health.Validate(); err != nil {
+			return fmt.Errorf("health config: %w", err)
 		}
 	}
 
