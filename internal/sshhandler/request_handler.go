@@ -4,8 +4,12 @@
 package sshhandler
 
 import (
+	"fmt"
+
 	"go.uber.org/zap"
 	"golang.org/x/crypto/ssh"
+
+	"gateway/internal/accesspolicy"
 )
 
 const (
@@ -128,6 +132,10 @@ func (h *SSHRequestHandler) handleRequest(req Request, sessionSignals SSHSession
 	shouldLog := false
 	extra := map[string]any{}
 
+	// forcedCommand, when set by policy, is forwarded upstream as an exec in
+	// place of the client's shell or exec request (forceCommand pinning).
+	forcedCommand := ""
+
 	switch req.GetType() {
 	case requestTypePty:
 		var ptyReq ptyReq
@@ -141,6 +149,13 @@ func (h *SSHRequestHandler) handleRequest(req Request, sessionSignals SSHSession
 		command = req.GetType()
 
 		shouldLog = true
+
+		check, denied := h.enforce(req, requestTypeShell, "", h.checkShell)
+		if denied {
+			return
+		}
+
+		forcedCommand = check.ForcedCommand
 	case requestTypeExec:
 		sessionStarted = true
 
@@ -151,6 +166,15 @@ func (h *SSHRequestHandler) handleRequest(req Request, sessionSignals SSHSession
 
 		shouldLog = true
 		extra["command"] = execReq.Command
+
+		check, denied := h.enforce(req, requestTypeExec, execReq.Command, func() accesspolicy.CommandCheck {
+			return h.commandRules.CheckExec(execReq.Command)
+		})
+		if denied {
+			return
+		}
+
+		forcedCommand = check.ForcedCommand
 	case requestTypeSubsystem:
 		sessionStarted = true
 
@@ -161,6 +185,12 @@ func (h *SSHRequestHandler) handleRequest(req Request, sessionSignals SSHSession
 
 		shouldLog = true
 		extra["name"] = subsystemReq.Name
+
+		if _, denied := h.enforce(req, requestTypeSubsystem, subsystemReq.Name, func() accesspolicy.CommandCheck {
+			return h.commandRules.CheckSubsystem(subsystemReq.Name)
+		}); denied {
+			return
+		}
 	case requestTypeWindowChange:
 		var windowChangeReq windowChangeReq
 		h.parseRequestPayload(req, &windowChangeReq)
@@ -175,7 +205,7 @@ func (h *SSHRequestHandler) handleRequest(req Request, sessionSignals SSHSession
 			zap.Any("ssh", h.sshChannelCtx.withRequest(req.GetType(), extra)))
 	}
 
-	if err := forwardRequest(h.targetChannel, req); err != nil {
+	if err := h.forward(req, forcedCommand); err != nil {
 		h.logger.Error("Failed to forward request",
 			zap.Any("ssh", h.sshChannelCtx.withRequest(req.GetType(), nil)),
 			zap.Error(err))
@@ -189,6 +219,99 @@ func (h *SSHRequestHandler) handleRequest(req Request, sessionSignals SSHSession
 
 		close(sessionSignals.started)
 	}
+}
+
+// enforce applies the access-policy command controls to a session-start request.
+// It is a no-op (returns an allowed check) when enforcement is disabled. It emits
+// the L14 authz_command event for every decision, and on denial writes a
+// client-facing message and replies failure without forwarding. The bool return
+// reports whether the request was denied and the caller must stop.
+func (h *SSHRequestHandler) enforce(req Request, reqType, command string, check func() accesspolicy.CommandCheck) (accesspolicy.CommandCheck, bool) {
+	if h.commandRules == nil {
+		return accesspolicy.CommandCheck{Outcome: accesspolicy.CommandAllowed}, false
+	}
+
+	result := check()
+	h.emitCommandEvent(reqType, command, result)
+
+	if result.Allowed() {
+		return result, false
+	}
+
+	h.denyRequest(req, reqType)
+
+	return result, true
+}
+
+// checkShell adapts CommandRules.CheckShell to the enforce callback signature.
+func (h *SSHRequestHandler) checkShell() accesspolicy.CommandCheck {
+	return h.commandRules.CheckShell()
+}
+
+// emitCommandEvent logs the L14 authz_command event: Info when authorized or
+// forced, Warn when denied. conn_id and the GAT user are already attached to the
+// logger; the event carries the resolved shell_user, policy, and decision.
+func (h *SSHRequestHandler) emitCommandEvent(reqType, command string, check accesspolicy.CommandCheck) {
+	event := accesspolicy.CommandEvent{
+		ShellUser:   h.sshChannelCtx.username,
+		PolicyName:  h.sshChannelCtx.policyName,
+		RequestType: reqType,
+		Command:     command,
+		Check:       check,
+	}
+
+	if check.Allowed() {
+		h.logger.Info("SSH command authorized by access policy", zap.Object("authz", event))
+
+		return
+	}
+
+	h.logger.Warn("SSH command denied by access policy", zap.Object("authz", event))
+}
+
+// denyRequest rejects a request denied by policy: it writes a human-readable
+// message to the client's stderr (best-effort) and replies failure. The client
+// then tears down the session; not forwarding is what actually prevents the
+// command from reaching the upstream.
+func (h *SSHRequestHandler) denyRequest(req Request, reqType string) {
+	if h.clientChannel != nil {
+		msg := fmt.Sprintf("\r\nTwingate gateway: %s request denied by access policy.\r\n", reqType)
+		if _, err := h.clientChannel.Stderr().Write([]byte(msg)); err != nil {
+			h.logger.Debug("Failed to write policy denial message", zap.Error(err))
+		}
+	}
+
+	if req.GetWantReply() {
+		if err := req.Reply(false, nil); err != nil {
+			h.logger.Error("Failed to reply to denied request", zap.Error(err))
+		}
+	}
+}
+
+// forward sends the request upstream. When forcedCommand is set, the request is
+// rewritten to an exec of that command (forceCommand pinning); otherwise it is
+// forwarded verbatim.
+func (h *SSHRequestHandler) forward(req Request, forcedCommand string) error {
+	if forcedCommand == "" {
+		return forwardRequest(h.targetChannel, req)
+	}
+
+	payload := ssh.Marshal(execReq{Command: forcedCommand})
+
+	reply, err := h.targetChannel.SendRequest(requestTypeExec, req.GetWantReply(), payload)
+	if err != nil {
+		if req.GetWantReply() {
+			_ = req.Reply(false, nil)
+		}
+
+		return err
+	}
+
+	if req.GetWantReply() {
+		return req.Reply(reply, nil)
+	}
+
+	return nil
 }
 
 type SSHRequestHandler struct {
@@ -211,6 +334,17 @@ type SSHRequestHandler struct {
 
 	// Callback for when a window-change request is received
 	onWindowChange func(req windowChangeReq)
+
+	// commandRules is the resolved access-policy command controls (Seam B). It is
+	// set only on the downstream→upstream (source) handler and only when the
+	// opt-in ssh.access section matched the connection; nil means requests are
+	// forwarded exactly as upstream.
+	commandRules *accesspolicy.CommandRules
+
+	// clientChannel is the downstream (client) channel, used to write a
+	// human-readable message when a request is denied by policy. It is set only
+	// on the source handler.
+	clientChannel ssh.Channel
 }
 
 // Processes SSH channel requests from the source go channel and forwards them to the target SSH channel

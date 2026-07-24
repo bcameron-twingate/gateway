@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net"
 	"sync"
 	"time"
@@ -14,7 +15,9 @@ import (
 	"go.uber.org/zap"
 	"golang.org/x/crypto/ssh"
 
+	"gateway/internal/accesspolicy"
 	"gateway/internal/connect"
+	"gateway/internal/provisioner"
 )
 
 // Factory for creating SSH Client and Server Connections (downstream and upstream).
@@ -68,7 +71,10 @@ func (f *defaultConnPairFactory) NewConnPair(logger *zap.Logger, sshCtx *sshCont
 	return NewSSHConnPair(logger, sshCtx, downstreamConn, downstreamChannels, downstreamRequests, upstreamConn, upstreamChannels, upstreamRequests)
 }
 
-var errShuttingDown = errors.New("shutting down")
+var (
+	errShuttingDown   = errors.New("shutting down")
+	errAccessRejected = errors.New("access rejected by policy")
+)
 
 // Timeout for connecting to the upstream SSH server.
 const upstreamConnTimeout = 10 * time.Second
@@ -93,16 +99,40 @@ type SSHProxy struct {
 	sshConnFactory  sshConnFactory
 	netDialer       netDialerFactory
 	connPairFactory connPairFactory
+
+	// provisioner performs JIT host-user provisioning. It is nil unless the
+	// opt-in access-policy section is configured; even then it acts only for
+	// connections whose matched policy defines a provisioning block.
+	provisioner *provisioner.Provisioner
 }
 
 func NewProxy(config Config) *SSHProxy {
-	return &SSHProxy{
+	proxy := &SSHProxy{
 		connsMap:        map[ConnPair]struct{}{},
 		config:          config,
 		sshConnFactory:  &defaultSSHConnFactory{},
 		netDialer:       &defaultNetDialer{},
 		connPairFactory: &defaultConnPairFactory{},
 	}
+
+	// Build the provisioner only when the access-policy engine is present. Its
+	// executor reuses the proxy's dial/handshake factories and the config's
+	// cert-minting path to reach targets as the sudoers-locked admin principal.
+	if config.accessEngine != nil {
+		executor := &sshAdminExecutor{
+			proxy:     proxy,
+			adminUser: config.provDefaults.AdminUser,
+		}
+		proxy.provisioner = provisioner.New(executor, provisioner.Options{
+			MarkerGroup: config.provDefaults.MarkerGroup,
+			Shell:       config.provDefaults.Shell,
+			UIDMin:      config.provDefaults.UIDMin,
+			UIDMax:      config.provDefaults.UIDMax,
+			Logger:      config.logger,
+		})
+	}
+
+	return proxy
 }
 
 func (p *SSHProxy) Start(ctx context.Context, listener net.Listener) error {
@@ -116,6 +146,14 @@ func (p *SSHProxy) Start(ctx context.Context, listener net.Listener) error {
 	}
 
 	p.downstreamConfig = downstreamConfig
+
+	// Start the drop-mode reconciliation sweep only when at least one policy uses
+	// drop mode: keep-only (and stock) deployments never spool an orphan, so there
+	// is nothing to reconcile and no idle sweep goroutine is started. It is also a
+	// no-op when the sweep interval is disabled.
+	if p.provisioner != nil && p.config.provHasDrop {
+		go p.provisioner.Run(ctx, p.config.provDefaults.SweepInterval)
+	}
 
 	// Start handling incoming SSH connections
 	for {
@@ -137,7 +175,10 @@ func (p *SSHProxy) Start(ctx context.Context, listener net.Listener) error {
 		// Serve SSH connection in a separate goroutine
 		go func() {
 			err := p.serveConn(ctx, conn.(connect.Conn))
-			if err != nil {
+			// A policy rejection is an expected authz outcome, already recorded at
+			// Warn plus a structured authz_decision event inside serveConn; do not
+			// re-log it here as a proxy failure.
+			if err != nil && !errors.Is(err, errAccessRejected) {
 				p.config.logger.Error("Failed to serve SSH connection", zap.Error(err))
 			}
 		}()
@@ -159,6 +200,26 @@ func (p *SSHProxy) Shutdown(_ctx context.Context) {
 
 	// Wait for all the goroutines handling the SSH connections to finish
 	p.wg.Wait()
+}
+
+// provisionHostUser performs JIT host-user provisioning for a matched decision.
+// It returns the OS username to connect as and a release function to call at
+// session end. When provisioning is not configured or the matched policy omits
+// the provisioning block, it returns a nil release func and no error, leaving
+// the caller to connect as the resolved persona (stock Sessions 2–3 behavior).
+func (p *SSHProxy) provisionHostUser(ctx context.Context, decision accesspolicy.Decision, ssoUser, target string) (string, func(context.Context), error) {
+	if p.provisioner == nil || decision.Provisioning() == nil {
+		return "", nil, nil
+	}
+
+	prov := decision.Provisioning()
+
+	return p.provisioner.Provision(ctx, provisioner.Grant{
+		SSOUser: ssoUser,
+		Target:  target,
+		Mode:    prov.ModeOrDefault(),
+		Groups:  prov.Groups,
+	})
 }
 
 func (p *SSHProxy) serveConn(ctx context.Context, conn connect.Conn) error {
@@ -199,6 +260,66 @@ func (p *SSHProxy) serveConn(ctx context.Context, conn connect.Conn) error {
 		id:            hex.EncodeToString(downstreamSSHConn.SessionID()),
 		username:      upstream.username,
 		clientVersion: string(downstreamSSHConn.ClientVersion()),
+	}
+
+	// Seam A: resolve the client's requested OS user against the access policy
+	// and feed the result into the cert-minting path below. A nil engine means
+	// the ssh.access section was omitted, so behavior is stock upstream.
+	if p.config.accessEngine != nil {
+		claims := conn.GATClaims()
+		decision := p.config.accessEngine.Resolve(accesspolicy.Request{
+			SSOUser:       claims.User.Username,
+			Groups:        claims.User.Groups,
+			Resource:      claims.Resource.Address,
+			RequestedUser: downstreamSSHConn.User(),
+		})
+
+		logger.Info("SSH access decision", zap.Object("authz", decision))
+
+		if decision.Rejected() {
+			logger.Warn("SSH connection rejected by access policy", zap.Any("ssh", sshCtx.baseFields()))
+
+			rejectDownstreamSSH(downstreamSSHConn, downstreamSSHChannelsChan, logger, sshCtx)
+
+			return fmt.Errorf("%w: user %q on %q", errAccessRejected, downstreamSSHConn.User(), upstream.address)
+		}
+
+		if decision.Matched() {
+			upstream.username = decision.ResolvedUser
+			sshCtx.username = decision.ResolvedUser
+			// Carry the resolved command-control ruleset to the channel-request
+			// enforcement seam (Seam B). Nil for no-match, so stock connections
+			// forward requests unchanged.
+			sshCtx.commandRules = decision.CommandRules()
+			sshCtx.policyName = decision.PolicyName
+			sshCtx.ssoUser = claims.User.Username
+			// Carry the interactive-interception config to the input tap (Seam B,
+			// T2/T3). Nil when the policy omits the interactive block, so the input
+			// stream is left untapped.
+			sshCtx.interactive = decision.Interactive()
+
+			// Seam A2: JIT host-user provisioning. When the matched policy opts in,
+			// ensure an identity-derived OS user exists on the target and connect as
+			// it, so the session is attributed to the real identity. A nil
+			// provisioner or provisioning block leaves the resolved persona in place.
+			provisionedUser, release, provErr := p.provisionHostUser(ctx, decision, claims.User.Username, upstream.address)
+			if provErr != nil {
+				logger.Error("SSH host-user provisioning failed", zap.Error(provErr))
+
+				closeDownstreamSSH(downstreamSSHConn, downstreamSSHChannelsChan, logger, sshCtx)
+
+				return provErr
+			}
+
+			if release != nil {
+				// Release at session end (or on any later failure). Use a detached
+				// context so drop-mode cleanup still runs during shutdown.
+				defer release(context.WithoutCancel(ctx))
+
+				upstream.username = provisionedUser
+				sshCtx.username = provisionedUser
+			}
+		}
 	}
 
 	upstreamConfig, err := p.config.GetUpstreamConfig(ctx, upstream)
@@ -270,6 +391,23 @@ func closeDownstreamSSH(conn ssh.Conn, channels <-chan ssh.NewChannel, logger *z
 		chLogger.Debug("Rejecting channel")
 
 		if err := newChannel.Reject(ssh.ConnectionFailed, "upstream connection failed"); err != nil {
+			chLogger.Error("Failed to reject channel", zap.Error(err))
+		}
+	}
+}
+
+// rejectDownstreamSSH closes the connection and rejects any queued channels with
+// an access-policy reason. It mirrors closeDownstreamSSH but surfaces a
+// policy-specific message to the client rather than an upstream-failure one.
+func rejectDownstreamSSH(conn ssh.Conn, channels <-chan ssh.NewChannel, logger *zap.Logger, sshCtx *sshContext) {
+	_ = conn.Close()
+
+	for newChannel := range channels {
+		chCtx := newSSHChannelContext(sshCtx, newChannel.ChannelType(), labelDownstream, labelUpstream)
+		chLogger := logger.With(zap.Any("ssh", chCtx.baseFields()))
+		chLogger.Debug("Rejecting channel")
+
+		if err := newChannel.Reject(ssh.Prohibited, "access denied by gateway policy"); err != nil {
 			chLogger.Error("Failed to reject channel", zap.Error(err))
 		}
 	}

@@ -17,6 +17,7 @@ import (
 	"go.uber.org/zap"
 	"golang.org/x/crypto/ssh"
 
+	"gateway/internal/accesspolicy"
 	"gateway/internal/config"
 )
 
@@ -61,6 +62,20 @@ type Config struct {
 	userCertTTL      time.Duration
 	gatewayUsername  string
 
+	// accessEngine resolves the requested SSH username against the access policy.
+	// It is nil when the ssh.access section is omitted, in which case the
+	// gateway behaves exactly as upstream.
+	accessEngine *accesspolicy.Engine
+
+	// provDefaults holds the resolved gateway-wide JIT provisioning settings. It
+	// is only meaningful when accessEngine is non-nil; provisioning still runs
+	// solely for policies that define a provisioning block.
+	provDefaults accesspolicy.ProvisioningDefaults
+
+	// provHasDrop is true when at least one policy provisions in drop mode. Only
+	// then is the reconciliation sweep worth running.
+	provHasDrop bool
+
 	auditLog *config.AuditLogConfig
 	logger   *zap.Logger
 }
@@ -97,6 +112,19 @@ func NewConfig(auditLogConfig *config.AuditLogConfig, sshCfg *config.SSHConfig, 
 		userCertTTL = defaultUserCertTTL
 	}
 
+	// Build the access-policy engine only when the opt-in section is present.
+	var accessEngine *accesspolicy.Engine
+
+	var provDefaults accesspolicy.ProvisioningDefaults
+
+	var provHasDrop bool
+
+	if sshCfg.Access != nil {
+		accessEngine = accesspolicy.NewEngine(sshCfg.Access)
+		provDefaults = accesspolicy.ResolveProvisioningDefaults(sshCfg.Access.Provisioning)
+		provHasDrop = sshCfg.Access.HasDropProvisioning()
+	}
+
 	return &Config{
 		caConfig:         caConfig,
 		gatewaySigner:    gatewaySigner,
@@ -104,6 +132,9 @@ func NewConfig(auditLogConfig *config.AuditLogConfig, sshCfg *config.SSHConfig, 
 		hostCertTTL:      hostCertTTL,
 		userCertTTL:      userCertTTL,
 		gatewayUsername:  sshCfg.Gateway.Username,
+		accessEngine:     accessEngine,
+		provDefaults:     provDefaults,
+		provHasDrop:      provHasDrop,
 
 		auditLog: auditLogConfig,
 		logger:   logger,

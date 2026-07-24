@@ -4,6 +4,7 @@
 package sshhandler
 
 import (
+	"fmt"
 	"io"
 	"sync"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"go.uber.org/zap"
 	"golang.org/x/crypto/ssh"
 
+	"gateway/internal/accesspolicy"
 	"gateway/internal/sessionrecorder"
 )
 
@@ -127,6 +129,11 @@ func (c *SSHChannelPair) serve() {
 				logger.Error("failed to write resize event", zap.Error(err))
 			}
 		},
+		// Seam B: the source (downstream→upstream) handler enforces the resolved
+		// access-policy command controls. Both are nil for stock connections, so
+		// requests forward exactly as upstream.
+		commandRules:  c.sshChannelCtx.commandRules,
+		clientChannel: c.sourceChannel,
 	}
 	sourceSessionSignals := sourceRequestHandler.handleRequests()
 
@@ -153,19 +160,39 @@ func (c *SSHChannelPair) serve() {
 	var command string
 
 	if c.sshChannelCtx.channelType == "session" {
-		// Wait for session to start from source prior to starting the data copying
+		// Wait for session to start from source prior to starting the data copying.
+		// A buffered started signal is preferred over finished so a fast
+		// exec-then-close does not race the finished signal and drop a valid
+		// session.
 		select {
 		case command = <-sourceSessionSignals.started:
-			logger.Debug("Source session started", zap.String("command", command))
-			asciinemaHeader.Command = command
-		case <-time.After(sessionStartTimeout):
-			logger.Error("Timeout waiting for source session to start")
+		default:
+			select {
+			case command = <-sourceSessionSignals.started:
+			case <-sourceSessionSignals.finished:
+				// The source request stream closed before any session started.
+				// This happens on a clean client disconnect and after an
+				// access-policy denial (the client tears down once its request is
+				// refused), so unwind promptly instead of waiting out the timeout.
+				logger.Debug("Source requests finished before session start")
+				c.closeChannels(logger)
 
-			return
+				return
+			case <-time.After(sessionStartTimeout):
+				logger.Error("Timeout waiting for source session to start")
+				c.closeChannels(logger)
+
+				return
+			}
 		}
+
+		logger.Debug("Source session started", zap.String("command", command))
+		asciinemaHeader.Command = command
 	}
 
 	var processor io.Writer
+
+	var inputProcessor io.Writer
 
 	if command == requestTypeShell {
 		recMu.Lock()
@@ -186,6 +213,25 @@ func (c *SSHChannelPair) serve() {
 		}
 
 		processor = &TerminalOutputRecorder{recorder: rec}
+
+		// Seam B, T2/T3: tap the downstream→upstream input stream to reconstruct
+		// typed commands for audit and, when detect-and-kill is configured,
+		// termination. Nil interactive config leaves the input stream untapped
+		// (default off), preserving stock behavior. A forceCommand-pinned session
+		// is rewritten upstream to a single exec, so its keystrokes are not a shell
+		// command line — tapping it would emit misleading interactive_command
+		// events (and spuriously kill under T3), so skip the tap in that case.
+		forced := c.sshChannelCtx.commandRules != nil && c.sshChannelCtx.commandRules.ForceCommand != ""
+		if c.sshChannelCtx.interactive != nil && !forced {
+			inputProcessor = accesspolicy.NewInteractiveMonitor(
+				logger,
+				c.sshChannelCtx.interactive,
+				c.sshChannelCtx.commandRules,
+				c.sshChannelCtx.username,
+				c.sshChannelCtx.policyName,
+				c.killSession(logger),
+			)
+		}
 	}
 
 	copier := &BidirectionalCopier{
@@ -196,6 +242,7 @@ func (c *SSHChannelPair) serve() {
 			Dst:             c.targetChannel,
 			EOFTriggerCh:    sourceEOFTrigger,
 			ChannelClosedCh: sourceSessionSignals.finished,
+			Tap:             inputProcessor,
 		},
 
 		TargetToSource: ChannelCopyPair{
@@ -209,4 +256,46 @@ func (c *SSHChannelPair) serve() {
 	}
 
 	copier.start()
+}
+
+// closeChannels tears down both ends of the pair. It is used on the early-return
+// paths — a client disconnect before any session started, or the session-start
+// timeout — where the bidirectional copier (the normal owner of channel teardown)
+// never runs. Without this, the upstream channel opened by forwardChannels and its
+// request-handler goroutine would linger until the whole SSH connection closes;
+// the T1 command-control denial exercises this path on every refused session.
+// Double-closes are expected (the peer may already have closed) and logged at
+// debug.
+func (c *SSHChannelPair) closeChannels(logger *zap.Logger) {
+	if err := c.targetChannel.Close(); err != nil {
+		logger.Debug("Failed to close target channel on teardown", zap.Error(err))
+	}
+
+	if err := c.sourceChannel.Close(); err != nil {
+		logger.Debug("Failed to close source channel on teardown", zap.Error(err))
+	}
+}
+
+// killSession returns the T3 termination callback for the interactive monitor.
+// It writes a human-readable reason to the client's stderr (best-effort) and
+// closes both channels, which unwinds the bidirectional copier and tears the
+// session down. It is best-effort: the denied command may already have executed
+// upstream before the close propagates (TECHNICAL_PLAN §4.4).
+func (c *SSHChannelPair) killSession(logger *zap.Logger) func(reason string) {
+	return func(reason string) {
+		logger.Warn("Terminating SSH session by access policy", zap.String("matched_pattern", reason))
+
+		msg := fmt.Sprintf("\r\nTwingate gateway: session terminated by access policy (matched %q).\r\n", reason)
+		if _, err := c.sourceChannel.Stderr().Write([]byte(msg)); err != nil {
+			logger.Debug("Failed to write session-termination message", zap.Error(err))
+		}
+
+		if err := c.targetChannel.Close(); err != nil {
+			logger.Debug("Failed to close target channel on termination", zap.Error(err))
+		}
+
+		if err := c.sourceChannel.Close(); err != nil {
+			logger.Debug("Failed to close source channel on termination", zap.Error(err))
+		}
+	}
 }
